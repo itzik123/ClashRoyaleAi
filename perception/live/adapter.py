@@ -36,6 +36,7 @@ from contracts import (
     TowerObservation,
     UnitObservation,
 )
+from live.ability_button import is_in_ability_button
 from live.board_filter import BOARD_HEIGHT, on_board
 from live.king_hp import read_king_hp
 from live.unit_hp import CALIBRATION_WIDTH, find_badges, match_badges, team_color_above_box
@@ -92,6 +93,7 @@ def build_game_state(
     my_elixir_spent: float = 0.0,
     opp_elixir_spent: float | None = None,
     tower_hp=None,
+    ability_button_present: bool = False,
 ) -> tuple[GameState, AdapterReport]:
     """One CRBAB `State` plus its two frames -> one `GameState`.
 
@@ -107,6 +109,11 @@ def build_game_state(
     `tower_hp`, a live/tower_hp.TowerHpTracker, reads the Princess Towers from
     their printed numeral instead of the bar wherever it can; it holds per-match
     state, so the caller owns it and resets it at match start.
+
+    `ability_button_present` (live/ability_button.py's reading): the button sits
+    inside the detector's crop and reads as a Battle Ram or Hog, so while it is
+    on screen a detection centred on it is dropped as off-board. Off by default,
+    so a real unit there is never dropped when there is no button.
     """
     arr = np.asarray(frame)[..., :3]
     height, width = arr.shape[:2]
@@ -135,7 +142,11 @@ def build_game_state(
             not_presence += 1
             continue
         left, top, right, bottom = pos.bbox
-        kept.append((team, unit, (left * sx, top * sy, right * sx, bottom * sy)))
+        native = (left * sx, top * sy, right * sx, bottom * sy)
+        if ability_button_present and is_in_ability_button(native, width, height):
+            off_board += 1
+            continue
+        kept.append((team, unit, native))
 
     # Badges are scanned once per frame and assigned to all units at once, so
     # two units cannot claim the same badge.

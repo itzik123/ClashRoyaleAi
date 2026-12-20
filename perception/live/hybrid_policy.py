@@ -15,11 +15,17 @@ docs/ppo_handoff_and_live_search.md Part 2. Per decision:
    bait net, which plays foreign cards badly.
 3. Pick argmax(score + PRIOR_WEIGHT * prior), with
    score = tower swing + elixir trade + value head at the horizon, and
-   prior = log p(card) + log p(cell | card) - max_cell log p(cell | card).
-   The cell term is taken relative to the card's best cell: the raw joint
-   log pi charges every play the spread of a 612-way placement head, and the
-   first simulator match made 13 plays in 180 decisions under it (the net's
-   own card head plays ~0.7 of the time).
+   prior = log p(card) - max log p(card) + log p(cell | card)
+           - max_cell log p(cell | card),
+   so the net's own argmax (a card's best cell, or the no-op) scores 0. The
+   cell term is relative to the card's best cell: the raw joint log pi charges
+   every play the spread of a 612-way placement head. The card term was
+   missing until live_hybrid_1220, where the no-op and every card started
+   level and search overrode the net on 31 of 31 plays. Inferno Tower under
+   a heavy push and a Rocket with a target have their card term floored at
+   FORCED_PRIOR_FLOOR, or the net's near-zero probability would veto them.
+   Threat, the mirror and its opponent deck read only enemies that persisted
+   one decision (PersistentEnemies, OpponentCards).
 4. Budget. Over `budget_ms` mid-rollout -> abort and play the net's argmax;
    after an abort the next decisions search top-2 x 2 only.
 5. Safety, as TeacherPolicy: hold when the hand could not be set in the mirror,
@@ -30,13 +36,15 @@ either) and the opponent's real elixir (the mirror assumes 5).
 """
 from __future__ import annotations
 
+import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
 from live.decision import DEFAULT_TILE, Decision
 from live.mirror import MirrorBuilder
+from live.opponent_tracker import CONFIRM_FRAMES, DERIVED, SPAWNER_S, SPAWNERS
 
 # shortcut: score weights are first guesses, not tuned; tune on recorded matches
 # once the live loop has logs of hybrid decisions.
@@ -44,6 +52,12 @@ W_TOWER = 1.0 / 1000.0   # per tower HP point of swing (dealt - taken)
 W_TRADE = 0.1            # per elixir of value (killed - lost)
 W_VALUE = 1.0            # value head at the horizon
 PRIOR_WEIGHT = 0.5
+#: Card-head floor for a card the situation calls for (Inferno Tower when
+#: `heavy`, Rocket with a target): BEST_A gives Rocket ~0.001 and Inferno
+#: ~0.006, a -3.4 / -2.5 handicap that no rollout could beat. At this floor the
+#: card still needs > -PRIOR_WEIGHT * FLOOR (0.5 = 500 tower HP) of rollout gain
+#: over the no-op, so noise alone does not fire it.
+FORCED_PRIOR_FLOOR = -1.0
 
 # Live elixir discipline (live_2116: 37 of 38 plays from one slot, elixir >= 5
 # on 1.8% of decisions, so Inferno Tower and Rocket never left the hand).
@@ -59,6 +73,16 @@ CLUSTER_RADIUS = 2.0
 CLUSTER_MIN = 3            # Rocket on troops only into this many enemy units
 # shortcut: Princess Tower max at live level 16; use TowerHpTracker.maxima() once plumbed in
 PRINCESS_MAX_HP = 4858
+
+# One-frame misreads (live_hybrid_1220: a lone "goblin" at (14,12) at 10.4 s
+# released the bank; 23 enemy classes against an 8-card deck).
+#: An enemy counts only if some enemy stood this close on the previous decision
+#: (~1 s apart; the fastest troops cover ~2.6 tiles/s).
+PERSIST_RADIUS = 3.0
+#: The mirror's opponent deck: classes seen on >= CONFIRM_FRAMES decisions,
+#: ranked by sightings weighted exp(-age / OPP_TAU_S). A real deck cycles all 8
+#: cards well inside this; an early misread that never recurs fades out.
+OPP_TAU_S = 60.0
 
 #: Pads the perceived opponent cards to a full deck for the mirror. Common,
 #: non-Champion cards the heuristic plays sensibly.
@@ -89,6 +113,59 @@ class HybridStats:
                 f"{self.aborts}; search p50 {p50} ms, p95 {p95} ms")
 
 
+class PersistentEnemies:
+    """Enemy units that also had an enemy within PERSIST_RADIUS one decision ago."""
+
+    def __init__(self):
+        self._prev: list[tuple[int, int]] = []
+
+    def reset(self) -> None:
+        self._prev = []
+
+    def filter(self, units) -> list:
+        enemies = [u for u in units if u.team == 1]
+        r2 = PERSIST_RADIUS ** 2
+        kept = [u for u in enemies if any((u.tile_x - x) ** 2 + (u.tile_y - y) ** 2 <= r2
+                                          for x, y in self._prev)]
+        self._prev = [(u.tile_x, u.tile_y) for u in enemies]
+        return kept
+
+
+class OpponentCards:
+    """Which opponent cards the mirror's heuristic holds, by confirmed, recent
+    sightings. Spawned children (a Night Witch's Bats) and derived bodies do not
+    count as cards, as in live/opponent_tracker."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self) -> None:
+        self.hits: dict[int, list[float]] = {}
+        self.spawner_t: dict[str, float] = {}
+        self.refused: set[int] = set()
+
+    def update(self, enemies, t: float) -> None:
+        for u in enemies:
+            if u.unit_name in SPAWNERS:
+                self.spawner_t[u.unit_name] = t
+        ids = set()
+        for u in enemies:
+            if u.card_sim_id < 0 or u.unit_name in DERIVED:
+                continue
+            if any(u.unit_name in kids and t - self.spawner_t.get(sp, -math.inf) <= SPAWNER_S
+                   for sp, kids in SPAWNERS.items()):
+                continue
+            ids.add(int(u.card_sim_id))
+        for c in ids:
+            self.hits.setdefault(c, []).append(t)
+
+    def top(self, t: float, n: int = 8) -> list[int]:
+        score = {c: sum(math.exp(-(t - x) / OPP_TAU_S) for x in v)
+                 for c, v in self.hits.items()
+                 if len(v) >= CONFIRM_FRAMES and c not in self.refused}
+        return [c for c, _ in sorted(score.items(), key=lambda kv: (-kv[1], kv[0]))[:n]]
+
+
 class HybridPolicy:
     """Implements the loop's `decide(gs, ready, now) -> Decision` interface.
 
@@ -117,6 +194,9 @@ class HybridPolicy:
         from python_ai.deck import _lookup  # noqa: PLC0415
         self._filler = [_lookup(n) for n in FILLER]
         self.opp_seen: list[int] = []
+        self.persist = PersistentEnemies()
+        self.opp_cards = OpponentCards()
+        self.last_probs = None
         self.builder = self._make_builder()
         self.stats = HybridStats()
         self.last_gaps = None
@@ -133,6 +213,8 @@ class HybridPolicy:
         if in_game and not self._was_in_game:
             self.neural.reset_hidden()
             self.opp_seen = []
+            self.persist.reset()
+            self.opp_cards.reset()
             self.reduced = False
             self.builder = self._make_builder()
             self._last_play = (-1e9, 0.0, 0.0)
@@ -151,22 +233,23 @@ class HybridPolicy:
         kw = {"engine": self._engine} if self._engine is not None else {}
         return self._factory(self.deck, opp_deck=self._opp_deck(), **kw)
 
-    def _note_opponent_cards(self, opp_bodies: dict) -> None:
-        """Rebuild the mirror when a new opponent card shows up, so the
-        heuristic holds the cards this opponent actually plays."""
-        new = [int(c) for c in opp_bodies if int(c) not in self.opp_seen]
-        if not new or len(self.opp_seen) >= 8:
+    def _refresh_opponent_deck(self, now: float) -> None:
+        """Rebuild the mirror when the confirmed top-8 opponent cards change, so
+        the heuristic holds the cards this opponent actually plays."""
+        top = self.opp_cards.top(now)
+        if set(top) == set(self.opp_seen):
             return
         before = list(self.opp_seen)
-        self.opp_seen += new
+        self.opp_seen = top
         try:
-            from python_ai.deck import E  # noqa: PLC0415
-            refusal = E.validate_deck_slots(self._opp_deck())
+            refusal = self._E.validate_deck_slots(self._opp_deck())
             if refusal:
                 raise ValueError(refusal)
             self.builder = self._make_builder()
         except Exception:                                   # noqa: BLE001
-            self.opp_seen = before      # an engine-refused card stays out
+            # An engine-refused card stays out for the rest of the match.
+            self.opp_cards.refused |= set(top) - set(before)
+            self.opp_seen = before
 
     # -- the decision -----------------------------------------------------
     def decide(self, gs, ready, now: float) -> Decision:
@@ -174,6 +257,13 @@ class HybridPolicy:
         self.stats.decisions += 1
         if nn._hx is None:
             nn.reset_hidden()
+
+        # Enemies that persisted one decision feed threat, the mirror and the
+        # opponent deck; the net still sees the raw board, as it was trained.
+        enemies = self.persist.filter(gs.units)
+        self.opp_cards.update(enemies, now)
+        self._refresh_opponent_deck(now)
+        gs_mirror = replace(gs, units=tuple(u for u in gs.units if u.team != 1) + tuple(enemies))
 
         # 1. Propose. Always advances the LSTM, so the match history stays
         # whole even on a held decision.
@@ -183,7 +273,7 @@ class HybridPolicy:
         name = [info(c)["name"] if c >= 0 else "" for c in hand]
         cost = [info(c)["cost"] if c >= 0 else 99.0 for c in hand]
         elixir = self._elixir(gs, now)
-        threat = [u for u in gs.units if u.team == 1 and u.tile_y <= THREAT_ROW
+        threat = [u for u in enemies if u.tile_y <= THREAT_ROW
                   and not (u.card_sim_id >= 0 and info(u.card_sim_id)["is_building"])]
         heavy = len(threat) >= 3 or any(
             u.card_sim_id >= 0 and info(u.card_sim_id)["cost"] >= HEAVY_COST
@@ -193,32 +283,50 @@ class HybridPolicy:
             feats, embeds, smap = net.extract_features(obs)
             logits, _a1, _a2, _v, (nn._hx, nn._cx) = net.step_lstm_and_card(
                 feats, (nn._hx, nn._cx), net.affordability_mask(obs))
+            self.last_probs = torch.softmax(logits, -1)[0].tolist()
             lp_card = torch.log_softmax(logits, -1)[0]
             noop = net.hand_size
-            # Priors are relative to the card's best cell only: the card head
-            # plays ~0.8 of the time, and its log p(card) charged every wait.
-            cands = [(noop, None, 0.0)] + finish
+            # prior = log p(card) - log p(net's card) + log p(cell|card) - max_cell:
+            # 0 for the net's own argmax, negative for everything it likes less,
+            # so a wait the net wants is not undone by rollout noise.
+            lp_top = float(lp_card.max())
+            net_slot = int(lp_card.argmax())
+            net_key = (noop, None) if net_slot == noop else None
+            cands = [(noop, None, float(lp_card[noop]) - lp_top)] + finish
             n_cards, n_cells = (2, 2) if self.reduced else self.top
             slots = [int(s) for s in lp_card[:noop].argsort(descending=True)
                      if torch.isfinite(lp_card[s])][:n_cards]
             inferno = next((i for i, n in enumerate(name) if n == "Inferno Tower"), None)
             if heavy and inferno is not None and inferno not in slots:
                 slots.append(inferno)
+            # Rocket rarely makes the net's top cards; let the simulator judge it
+            # whenever it is affordable and has a target.
+            rocket = next((i for i, n in enumerate(name) if n == "Rocket"), None)
+            if (rocket is not None and rocket not in slots and cost[rocket] <= elixir + 1e-6
+                    and bool(self._allowed_cells(gs_mirror, "Rocket", torch.zeros(
+                        net.board_width * net.board_height)).any())):
+                slots.append(rocket)
             for slot in slots:
-                if cost[slot] > elixir + 1e-6:
+                if cost[slot] > elixir + 1e-6 or not torch.isfinite(lp_card[slot]):
                     continue
                 card = torch.tensor([slot])
                 lp_cell = torch.log_softmax(
                     nn.masked_placement(gs, obs, slot, card, embeds, smap), -1)[0]
-                allowed = self._allowed_cells(gs, name[slot], lp_cell)
+                allowed = self._allowed_cells(gs_mirror, name[slot], lp_cell)
                 if allowed is not None:
                     lp_cell = lp_cell.masked_fill(~allowed, float("-inf"))
                 top = lp_cell.max()
                 if not torch.isfinite(top):
                     continue
+                lp_slot = float(lp_card[slot]) - lp_top
+                if ((heavy and slot == inferno)
+                        or (name[slot] == "Rocket" and allowed is not None and bool(allowed.any()))):
+                    lp_slot = max(lp_slot, FORCED_PRIOR_FLOOR)
+                if slot == net_slot:
+                    net_key = (slot, int(lp_cell.argmax()))
                 for cell in lp_cell.argsort(descending=True)[:n_cells]:
                     if torch.isfinite(lp_cell[cell]):
-                        cands.append((slot, int(cell), float(lp_cell[cell] - top)))
+                        cands.append((slot, int(cell), lp_slot + float(lp_cell[cell] - top)))
 
         # Discipline gates, before the mirror (cheap holds).
         if now - self._last_play[0] < PLAY_COOLDOWN_S:
@@ -230,10 +338,9 @@ class HybridPolicy:
                 return self._hold(f"hold: banking ({elixir:.1f} < {BANK_ELIXIR})")
 
         # 2. The mirror.
-        env, gaps = self.builder.build(gs)
-        opp_deck = list(self.builder.opp_deck)   # this env's, before any rebuild
+        env, gaps = self.builder.build(gs_mirror)
+        opp_deck = list(self.builder.opp_deck)
         self.last_gaps = gaps
-        self._note_opponent_cards(self.builder.last_opp_bodies)
         if not gaps.hand_set:
             self.stats.hand_refused += 1
             return self._hold(f"hold: hand not set ({gaps.hand_reason})")
@@ -242,7 +349,9 @@ class HybridPolicy:
         w = net.board_width
         cands = [c for c in cands if c[1] is None or env.is_valid_placement(
             int(gs.my_hand[c[0]]), float(c[1] % w), float(c[1] // w), 0)]
-        best_prior = max(cands, key=lambda c: c[2])
+        # The net's own choice if it survived the filters, else the best prior.
+        net_pick = next((c for c in cands if (c[0], c[1]) == net_key), None)
+        best_prior = net_pick or max(cands, key=lambda c: c[2])
 
         # 3. Check.
         t0 = time.perf_counter()
@@ -255,7 +364,7 @@ class HybridPolicy:
             k = int(np.argmax([s + PRIOR_WEIGHT * c[2]
                                for s, c in zip(scores, cands)]))
             pick, tag = cands[k], f"search {scores[k]:+.3f}"
-            if pick is not best_prior:
+            if net_pick is not None and pick is not net_pick:
                 self.stats.overrides += 1
 
         slot, cell, _ = pick

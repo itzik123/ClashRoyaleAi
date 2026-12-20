@@ -53,6 +53,7 @@ from clashroyalebuildabot.constants import (  # noqa: E402
 from clashroyalebuildabot.detectors.detector import Detector  # noqa: E402
 from clashroyalebuildabot.namespaces.cards import Cards  # noqa: E402
 from live.action_gate import MAX_STALENESS_MS, ActionGate  # noqa: E402
+from live.ability_button import read_ability_button  # noqa: E402
 from live.actuator import AdbActuator  # noqa: E402
 from live.adapter import build_game_state  # noqa: E402
 from live.decision import DEFAULT_TILE, Decision  # noqa: E402
@@ -516,6 +517,8 @@ class NeuralPolicy:
             # while the button is really lit; the caller must check that.
             self.ability_wants = tuple(a is not None and int(a.argmax(-1).item()) == 1
                                        for a in (_a1, _a2))
+            self.ability_probs = tuple(round(float(torch.softmax(a, -1)[0, 1].item()), 4)
+                                       for a in (_a1, _a2) if a is not None)
             # Inverse CDF with this second's uniform (see decide).
             self.last_probs = torch.softmax(logits, -1)[0].tolist()
             cdf = torch.softmax(logits / EVAL_CARD_TEMP, -1).cumsum(-1)
@@ -607,6 +610,11 @@ class NeuralPolicy:
 
 
 
+def _model_path(onnx_detector) -> str:
+    """The ONNX file a CRBAB detector actually loaded, as given (env override or default)."""
+    return str(getattr(onnx_detector, "model_path", "?"))
+
+
 def _sim_id_to_detector_name(sim_id: int) -> str | None:
     """Simulator card id -> the detector's own class name, or None if unknown.
 
@@ -646,15 +654,44 @@ def _detector_card_names() -> frozenset[str]:
                      for f in dataclasses.fields(Cards))
 
 
+def parse_ability_tap(value: str | None) -> tuple[int, int] | None:
+    """--ability-tap: None (off), "auto" (the calibrated button) or "X,Y"."""
+    if value is None:
+        return None
+    if value.strip().lower() == "auto":
+        from live.ability_button import DEFAULT_ABILITY_TAP  # noqa: PLC0415
+        return DEFAULT_ABILITY_TAP
+    x, y = (int(v) for v in value.split(","))
+    return x, y
+
+
+def maybe_tap_ability(actuator, gate, tap, button, wants, board_index, age_ms,
+                      awaiting_confirm: bool) -> bool:
+    """Tap the ability iff asked, the head wants it and the button reads ready.
+
+    Same freshness/idempotency gate as a card; recorded so one board never
+    fires the ability twice, but only once the tap was actually queued.
+    """
+    if (tap is None or button is None or not button.ready or not any(wants)
+            or awaiting_confirm or not gate.check(board_index, age_ms)):
+        return False
+    from live.actuator import Tap  # noqa: PLC0415
+    if not actuator.tap_ability(Tap(*tap)):
+        return False
+    gate.record(board_index)
+    return True
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--seconds", type=float, default=60.0)
     ap.add_argument("--act", action="store_true",
                     help="actually tap. Without it the loop only watches.")
-    ap.add_argument("--ability-tap", metavar="X,Y", default=None,
-                    help="UNTESTED (2026-12-20): tap this Android pixel when the net's "
-                         "first ability head says activate. Uncalibrated and blind to "
-                         "the button's readiness; off unless given.")
+    ap.add_argument("--ability-tap", metavar="auto|X,Y", default=None,
+                    help="tap the ability button when the net's ability head says "
+                         "activate AND the button reads ready (live/ability_button.py). "
+                         "'auto' = the calibrated (648,966) at 720x1280; off unless given. "
+                         "Never run live yet.")
     ap.add_argument("--window", default="BlueStacks App Player")
     ap.add_argument("--adb", metavar="SERIAL", default=None,
                     help="capture over adb (macOS / no WindowSource), e.g. 127.0.0.1:26625")
@@ -724,6 +761,7 @@ def main() -> int:
     from live.deck_hand import DEFAULT_POOL  # noqa: PLC0415
     ap.add_argument("--hand-pool", type=Path, default=DEFAULT_POOL)
     args = ap.parse_args()
+    ability_tap = parse_ability_tap(args.ability_tap)
 
     if args.frames and args.act:
         raise SystemExit("--act makes no sense while replaying a recording")
@@ -786,6 +824,10 @@ def main() -> int:
     # execution provider cannot be compared with another.
     print(f"execution provider: "
           f"{detector.unit_detector.sess.get_providers()[0]}")
+    # Which ONNX files actually loaded: env overrides (CRBAB_*) are otherwise invisible.
+    print(f"unit model: {_model_path(detector.unit_detector)}   "
+          f"side model: {_model_path(detector.unit_detector.side_detector)}   "
+          f"CRBAB_LOW_CONF={os.environ.get('CRBAB_LOW_CONF') or '(unset)'}")
     if args.ensure_match:
         # tools/ is not on the path. Added here so a run without the flag does
         # not depend on the navigation code.
@@ -924,10 +966,18 @@ def main() -> int:
     match.on_change(lambda in_match: (stabilizer.reset(), king_guard.reset(), opponent.reset(),
                                       finisher.reset())
                     if in_match else None)
+    # Match clock from the moment the gate opens, phase from the engine's own
+    # schedule. shortcut: a run joined mid-match reads elapsed from its first
+    # in-game frame, not the screen clock; parse the on-screen timer if that matters.
+    import clash_royale_env as _engine  # noqa: PLC0415
+    from clock.match_clock import MatchClock, engine_phase_schedule  # noqa: PLC0415
+    match_clock = MatchClock(schedule=engine_phase_schedule(_engine.elixir_multiplier_at_tick))
+    match.on_change(lambda in_match: setattr(match_clock, "started", False) if in_match else None)
 
     step_log = open(args.step_log, "a", encoding="utf-8") if args.step_log else None
     frame_dir = args.step_log.with_suffix("") if args.step_log else None
     kept_frames: dict = {}
+    button_readings: dict = {}  # frame.index -> AbilityButtonReading, last 5
 
     def perceive(frame):
         """capture-frame -> (State, GameState). Runs on the thread that owns
@@ -939,6 +989,11 @@ def main() -> int:
             kept_frames[frame.index] = native
             for k in [k for k in kept_frames if k < frame.index - 5]:
                 del kept_frames[k]
+        native_arr = np.array(native)
+        button = read_ability_button(native_arr)
+        button_readings[frame.index] = button
+        for k in [k for k in button_readings if k < frame.index - 5]:
+            del button_readings[k]
         small = native.resize((SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT), Image.LANCZOS)
         t = stages.time("1 decode+resize", t)
         state = detector.run(small)
@@ -953,16 +1008,24 @@ def main() -> int:
             # of an elixir.
             ledger.update(state.numbers.elixir.number,
                           now=frame.wall_time_ms / 1000.0)
+        elapsed, phase = 0.0, None
+        if in_match:
+            if not match_clock.started:
+                match_clock.start_at(frame.wall_time_ms)
+            elapsed = match_clock.elapsed_s(frame.wall_time_ms)
+            phase = match_clock.phase(frame.wall_time_ms)
         gs, _report = build_game_state(
-            state, np.array(native), np.array(small),
+            state, native_arr, np.array(small),
+            seconds_elapsed=elapsed, **({"phase": phase} if phase else {}),
             frame_index=frame.index, wall_time_ms=frame.wall_time_ms,
-            my_elixir_spent=ledger.spent, tower_hp=tower_hp)
+            my_elixir_spent=ledger.spent, tower_hp=tower_hp,
+            ability_button_present=button.present)
         if in_match:
             gs = replace(gs, units=stabilizer.apply(gs.units, frame.wall_time_ms / 1000.0,
                                                       towers_alive(gs)))
             gs = king_guard.apply(gs)
             gs = replace(gs, opp_elixir_estimate=opponent.update(
-                gs.units, frame.wall_time_ms / 1000.0, gs.phase))
+                gs.units, frame.wall_time_ms / 1000.0, phase=gs.phase, elapsed=elapsed))
 
         # The hand is replaced by the tracker's, not merged. The screen reading
         # still feeds the tracker as seed, tie-breaker between equal-cost cards
@@ -1124,10 +1187,11 @@ def main() -> int:
             if (decision.slot is not None and decision.slot + 1 < len(state.cards)
                     and state.cards[decision.slot + 1].name == "blank"):
                 decision = Decision(None, decision.tile, f"[slot blank] {decision.why}")
-            if (args.ability_tap and in_game and decision.slot is None
-                    and any(getattr(policy, "ability_wants", ()))):
-                from live.actuator import Tap as _Tap  # noqa: PLC0415
-                actuator.tap_ability(_Tap(*map(int, args.ability_tap.split(","))))
+            button = button_readings.get(board_index)
+            ability_tapped = in_game and decision.slot is None and maybe_tap_ability(
+                actuator, gate, ability_tap, button, getattr(policy, "ability_wants", ()),
+                board_index, age_ms,
+                confirmer.awaiting(time.perf_counter(), AWAIT_CONFIRM_S) is not None)
             if decision.slot is not None and confirmer.awaiting(
                     time.perf_counter(), AWAIT_CONFIRM_S) is not None:
                 decision = Decision(None, decision.tile,
@@ -1220,6 +1284,7 @@ def main() -> int:
                 step_log.write(json.dumps({
                     "t": round(now - t0, 2), "board": board_index, "screen": state.screen.name,
                     "in_game": in_game, "elixir": round(gs.my_elixir, 2),
+                    "match_s": round(gs.seconds_elapsed, 1), "phase": gs.phase.name,
                     "spent": ledger.spent, "hand_tracked": [_sim_id_to_detector_name(c) or c
                                                             for c in gs.my_hand],
                     "hand_screen": [c.name for c in state.cards[1:5]],
@@ -1234,6 +1299,9 @@ def main() -> int:
                               else [round(p, 3) for p in policy.last_probs]),
                     "decide_ms": round(ms, 1), "board_age_ms": round(age_ms, 1),
                     "capture_to_decision_ms": round(age_ms + ms, 1), "frame": img,
+                    "ability_btn": None if button is None else button.state,
+                    "ability_tapped": ability_tapped,
+                    "ability_probs": getattr(policy, "ability_probs", None),
                     "placements": placement_events}) + "\n")
                 step_log.flush()
             placement_events = []
