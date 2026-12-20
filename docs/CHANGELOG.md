@@ -14,6 +14,10 @@ The reasoning behind each change, with its measurements, is in
 
 *Gameplay-affecting.*
 
+- Spells deal real-game Crown Tower damage, scaled to the engine's level-9
+  towers: one Rocket now takes 11% of a Princess Tower (was 59%), The Log 1.1%
+  (was 11%). Every damaging spell is covered. See
+  `perception/UPSTREAM_REQUESTS.md` item 29.
 - A troop knocked off a bridge onto the riverbank no longer vibrates at the bridge
   mouth. It used to overshoot the mouth by a partial step, turn back, and repeat
   indefinitely: 18% of teacher-vs-teacher matches had one, up to 52 s long.
@@ -23,8 +27,39 @@ The reasoning behind each change, with its measurements, is in
 **Compatibility:** Checkpoints load. Troop trajectories change, so win rates are not
 comparable across this change.
 
-*Not gameplay-affecting* (perception, plus one probe-deck line in `python_ai/opponents/teacher.py` that changes no result; `include/` and `src/` untouched):
+*Not gameplay-affecting* (perception, log-bait training options, plus one probe-deck line in `python_ai/opponents/teacher.py` that changes no result; `include/` and `src/` untouched beyond item 29 and item 31 above):
 
+- **Live loop on a macOS/MuMu emulator over adb (`logbait-live-2026-12`).**
+  - `perception/capture/adb.py` (`AdbSource`, `mvp_loop.py --adb SERIAL`) grabs
+    raw `adb exec-out screencap` (~120 ms/frame on MuMu / Apple M4), and
+    `actuator.py` resolves platform-tools `adb` on PATH before `HD-Adb.exe`.
+  - Added `live/unit_stabilizer.py`, `live/opponent_tracker.py` (with
+    same-name-first matching, 10-cap confirmation-lag refund, and an `elapsed`
+    match-clock parameter), `live/finisher.py` (real-game Log/Rocket lethal
+    shares on confirmed low towers), and `live/hybrid_policy.py` (`--policy hybrid`).
+  - Added 720x1280 cross-checked numeral+bar tower HP, king HP, log bait hand
+    templates (`config/templates/deck_pool_logbait*`), and `perception/tests/assets/live_720/`.
+  - Added env-selectable detector models (`CRBAB_UNITS_MODEL`, `CRBAB_SIDE_MODEL`,
+    `CRBAB_LOW_CONF`) and fine-tuned `side_ft.onnx`.
+  - Wired opt-in Hero Knight ability tapping (`AdbActuator.tap_ability`,
+    `mvp_loop.py --ability-tap X,Y`, `NeuralPolicy.ability_wants`; off by default).
+  - Added `live/ability_button.py`: reads the Hero button as ready/dim/absent
+    (203 real frames: 54/15/134), `--ability-tap auto`, a ready-gated tap logged
+    as `ability_btn`/`ability_tapped`, and an adapter drop for the Battle Ram/Hog
+    false positives the detector reads off the button.
+  - Logged the ability head's P(activate) as `ability_probs` in the step log.
+  - Wired the live match clock (`MatchClock`, engine-derived 2x/3x phases) into
+    `mvp_loop.py`; `HybridPolicy` fixes (persistent threats, confirmed opponent
+    deck, net-pick prior, Rocket/Inferno prior floor). Offline 72-game A/B
+    (`eval_hybrid_1220`): neural 0.847, hybrid 0.542 -> 0.708; live default stays
+    `--policy neural`.
+- **Log bait training additions (`python_ai/`).**
+  - Added `envs/sensor_noise.py`, `rl/tactical_mask.py`, `rl/bc_aux.py`,
+    `CLASH_LR` and `LOW_ELIXIR_RENT` (off by default), plus action-delay and
+    league-mix tests.
+  - Added `action_delay_ticks` / `CLASH_ACTION_DELAY_TICKS` (default `0`,
+    unchanged) to `MicroRoyaleEnv` for sub-step latency evaluation (measured
+    2026-12-20: 1.0 s default outperforms 0.5 s on `BEST_A.pth`, 0.847 vs 0.819/0.806).
 - **The teacher can play as us in a real match.** `perception/live/mirror.py` rebuilds
   the engine from each perceived frame and reports every field it had to make up;
   `perception/live/teacher_policy.py` lets the UtilityTeacher rank candidates on that

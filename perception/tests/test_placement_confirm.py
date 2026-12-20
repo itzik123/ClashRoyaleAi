@@ -187,3 +187,22 @@ def test_untagged_plays_still_work():
         led.update(v, now=t)
     assert led.confirmed_tags == [None]
     assert led.cards == 1
+
+
+def test_confirmed_only_on_slot_change_or_a_whole_elixir_drop():
+    conf = PlacementConfirmer()
+    rec = conf.issue(FakeState(my_hand=(2, 6, 41, 25)), slot=1, card_name="inferno_tower",
+                     card_sim_id=6, tile=(5, 9), tap=(0, 0), now=0.0, raw_elixir=8.0)
+    assert conf.observe(FakeState(my_hand=(2, 6, 41, 25)), now=0.5, raw_elixir=8.0) == []
+    done = conf.observe(FakeState(my_hand=(2, 6, 41, 25)), now=1.0, raw_elixir=3.0)
+    assert done == [rec] and rec.confirmed and rec.elixir_dropped and rec.confirmed_after_s == 1.0
+    assert conf.observe(FakeState(my_hand=(2, 7, 41, 25)), now=1.5, raw_elixir=3.0) == []  # once
+
+
+def test_an_unplayed_tap_is_reported_unconfirmed_when_the_window_closes():
+    conf = PlacementConfirmer()
+    rec = conf.issue(FakeState(my_hand=(2, 6, 41, 25)), slot=1, card_name="inferno_tower",
+                     card_sim_id=6, tile=(5, 9), tap=(0, 0), now=0.0, raw_elixir=8.0)
+    conf.observe(FakeState(my_hand=(2, 6, 41, 25)), now=1.0, raw_elixir=8.0)
+    done = conf.observe(FakeState(my_hand=(2, 6, 41, 25)), now=10.0, raw_elixir=9.0)
+    assert done == [rec] and not rec.confirmed

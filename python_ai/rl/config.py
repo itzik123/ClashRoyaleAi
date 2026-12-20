@@ -35,7 +35,7 @@ class PPOConfig:
     gae_lambda: float = 0.9
 
     eps_clip: float = 0.2
-    lr: float = 3e-4
+    lr: float = float(os.environ.get("CLASH_LR", 3e-4))
 
     #: Steps collected per environment before an update.
     update_timestep: int = 500

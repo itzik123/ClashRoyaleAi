@@ -65,6 +65,8 @@ def main() -> int:
     ap.add_argument("--seconds", type=float, default=420.0,
                     help="hard stop; a 3-minute match plus overtime and lobby")
     ap.add_argument("--window", default="BlueStacks App Player")
+    ap.add_argument("--adb", metavar="SERIAL", default=None,
+                    help="capture over adb (macOS), e.g. 127.0.0.1:26625")
     args = ap.parse_args()
 
     expect = int(args.fps * args.seconds)
@@ -82,7 +84,11 @@ def main() -> int:
           f"(~{expect} frames, ~{expect * BYTES_PER_FRAME_ESTIMATE / 2**30:.1f} GiB)")
     print(f"stop early: create {stop_file}")
 
-    source = WindowSource(args.window)
+    if args.adb:
+        from capture.adb import AdbSource  # noqa: PLC0415
+        source = AdbSource(args.adb)
+    else:
+        source = WindowSource(args.window)
     print(f"game frame: {source.size[0]} x {source.size[1]}   "
           f"capture {source.fps:.1f} fps")
 

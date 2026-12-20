@@ -200,8 +200,9 @@ first step of every episode. Finished, not reverted:
   **+38%** (better on 75 boards, worse on 4), Zap +11%, Poison +7%, Arrows +4%,
   Fireball the same cell on 320/320. `teacher.spell_geometry`.
 
-**SPELLS HIT CROWN TOWERS FOR 100% OF THEIR DAMAGE -- proposed, NOT changed**
-(`perception/UPSTREAM_REQUESTS.md` item 29). The real game publishes a separate
+**SPELLS HIT CROWN TOWERS FOR 100% OF THEIR DAMAGE -- APPLIED 2026-12-07, see
+the 2026-12-07 note below** (`perception/UPSTREAM_REQUESTS.md` item 29). What
+follows is the evidence as it stood before the fix. The real game publishes a separate
 Crown Tower damage per spell: Fireball 159 of 688, Rocket 371 of 1484, The Log 41
 of 268 ([DeckShop](https://www.deckshop.pro/card/damage), friendly level 11 -- the
 level the registry's troop numbers match). `AreaSpell::spellTowerDamageMultiplier`
@@ -253,8 +254,8 @@ deviations and the before/after table are in `UPSTREAM_REQUESTS.md` item 32.
   as the rolling spells always did. So `card_probes.spell_effect` now reads
   Fireball's catch radius as 2.75, where it read 2.5.
 - **A spell can carry its own Crown Tower damage** (item 29's mechanism).
-  Only Poison sets it (21 a pulse). Every other spell still deals 100% to
-  towers, and the wider disc reach makes that gap bigger.
+  Since 2026-12-07 every damaging spell sets it (next section); this
+  paragraph described Poison as the only one.
 - **Cards:**
   - Giant Skeleton: 3126 hp; a fused bomb (3.0 s, radius 3, 886, knockback,
     `DelayedAreaDamageOnDeath`) that now reaches the tower he dies at.
@@ -287,6 +288,62 @@ Three fixes cover the eight tests that pinned the old engine:
 probe and the teacher's `_cells_for` held two copies of "on the tower", and
 fixing only the probe would have named the Graveyard the win condition and
 then cast it at its worst cell.
+
+## 2026-12-07: spells deal real-game Crown Tower damage (UPSTREAM item 29, applied)
+
+Applied on the maintainer's sign-off. `CardRegistry::crownTower(level11)` scales
+each published level-11 Crown Tower value by the engine's tower ratio
+(2534 / 3052; the King's 4008 / 4824 is the same 0.83), so one cast takes the
+same SHARE of a tower as in the real game. Measured on the rebuilt module, one
+cast on a Princess Tower: Rocket 284 (11.2%, was 1485 = 58.6%), The Log 29
+(was 269), Fireball 132, Zap 40, Arrows 63, Poison 136 (17 a pulse, was 21),
+Lightning 220, Giant Snowball 37. Barbarian Barrel (and Hero), Goblin Curse,
+Void, Tornado and Royal Delivery have no published figure and use ~25% of troop
+damage (marked "est." in the registry). C++ suite 737 cases, 736 pass, 1
+expected failure. **GAMEPLAY-AFFECTING**: a checkpoint trained before this date
+learned spell-finishing windows that no longer exist (two Rockets took a full
+Princess Tower; real: nine). The live finisher (`perception/live/finisher.py`)
+uses the same real-game shares (Log 0.0115, Rocket 0.112 of tower max).
+
+## 2026-12-20: log bait branch status, model eval, and live upgrades
+
+Branch `logbait-live-2026-12` (5 commits ahead of `origin/main`) runs on an
+Apple Silicon macOS host (`venv/` Python 3.11 + C++ engine built with `-O3`)
+alongside a 720×1280 MuMu emulator over plain `adb`. Summary of measured
+results from `../handoff/eval_20261220/` and `../handoff/upgrade_1220/REPORT.md`:
+
+- **Active checkpoint (`eval_20261220`, seeded `mode=neural`, argmax, minimal
+  tactical mask, 1 s delay, teacher 10; 48 ladder + 24 camp):**
+  - `python_ai/league_v2/BEST_A.pth` remains #1: ladder **37-9-2 (0.771)**
+    (mean elixir 3.30), camp **24-0-0 (1.000)** (3.20), combined **61/72 (0.847)**.
+  - `python_ai/logbait_league_v2_ppo_selfplay.pth` (170,860 self-play episodes
+    after Phase C) regressed sharply: ladder **19-27-2 (0.396)** (elixir 5.04),
+    camp **16-7-1 (0.667)** (4.71), combined **35/72 (0.486)**. Do not promote
+    over `BEST_A.pth`.
+- **0.5 s latency A/B on `BEST_A.pth` (`upgrade_1220/run_eval.sh`):**
+  1.0 s step + 1.0 s delay **0.847** (ladder 0.771, camp 1.000) vs 0.5 s delay /
+  1.0 s step **0.819** (ladder 0.792, camp 0.875) vs 0.5 s step + 0.5 s delay
+  **0.806** (ladder 0.729, camp 0.958). Defaults stay at 1.0 s; sub-step delay
+  is opt-in via `action_delay_ticks` / `CLASH_ACTION_DELAY_TICKS` (default `0`).
+- **Live opponent elixir tracker (`perception/live/opponent_tracker.py`):**
+  same-name matching before relabel, refund of 10-cap regen lost during the
+  3-frame confirmation delay, and `elapsed` match-clock argument (wired in
+  `mvp_loop.py` since 2026-12-21 via `MatchClock`, phases derived from
+  `elixir_multiplier_at_tick`). Measured on 16-deck engine matches with perfect vision
+  (`opp_tracker_ab.txt`): knowable-body MAE **2.50 -> 2.34** (1.0 s) and
+  **1.87 -> 1.78** (0.5 s); true-elixir MAE **2.56 -> 2.68** / **3.00 -> 3.10**,
+  dominated by invisible enemy spells.
+- **Hero Knight ability tap & `ft4` status:** `AdbActuator.tap_ability` and
+  `mvp_loop.py --ability-tap auto|X,Y` are wired off-by-default. Since
+  2026-12-21 `live/ability_button.py` reads the button (ready/dim/absent,
+  calibrated on 203 frames: 54/15/134 exactly), the tap fires only on `ready`,
+  and while the button is on screen the adapter drops the Battle Ram/Hog false
+  positives the detector reads off it. Verified live in 2 Training Camp games
+  on 2026-12-21, but BEST_A's ability head never chose "activate" (P on ready
+  decisions median 0.13, max 0.33), so it tapped 0 times; see `docs/TODO.md` P0. `ft4` detector fine-tuning is
+  blocked because the `ft3` training assets (`handoff/yolo/`, `yolo-venv`, base
+  `.pt`, original `live_logs` frames) are missing from both local disk and the
+  external SSD backup.
 
 ## 2026-09-28: the Reflex Lab, a browser demo for Show HN
 

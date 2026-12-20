@@ -122,3 +122,24 @@ def test_every_tracked_hand_is_four_distinct_in_deck_cards():
         t.update(tuple(t.hand), [(cost,)])
         assert len(set(t.hand)) == 4
         assert all(c in DECK for c in t.hand)
+
+
+def test_screen_first_seeds_on_two_agreeing_frames():
+    t = HandTracker(deck=DECK, costs=COSTS, screen_first=True)
+    t.update(START, [])
+    assert not t.seeded
+    t.update(START, [])
+    assert t.seeded and t.as_tuple() == START
+
+
+def test_screen_first_ignores_blank_and_one_off_reads_but_follows_a_stable_screen():
+    t = HandTracker(deck=DECK, costs=COSTS, screen_first=True)
+    t.update(START, []); t.update(START, [])
+    swapped = (10, 1, 7, 25)                     # 41 played, 7 in its slot
+    t.update((10, 1, UNKNOWN_CARD_SIM_ID, 25), [])
+    t.update(swapped, [])
+    assert t.as_tuple() == START                 # one frame is not enough
+    t.update(swapped, [])
+    assert t.as_tuple() == swapped and t.screen_overrides == 1
+    assert set(t.queue) == set(DECK) - set(swapped) and len(t.queue) == 4
+    assert list(t.queue)[-1] == 41               # the card that left joins the back

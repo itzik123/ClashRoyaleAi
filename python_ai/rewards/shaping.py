@@ -9,10 +9,10 @@ from python_ai.engine_constants import (
     BOARD_H, BOARD_W, MAX_BUILDING_HP, MAX_TROOP_HP, N_CHANNELS,
     OWN_TOWER_HP_TOTAL, SPATIAL_SIZE,
 )
-from python_ai.rewards.elixir_shaping import solvency_shaping
+from python_ai.rewards.elixir_shaping import SOLVENCY_RESERVE, solvency_shaping
 from python_ai.rewards.weights import (
     ELIXIR_OVERFLOW_THRESHOLD,
-    FLAWLESS_REQUIRES_CROWN, MAX_ELIXIR_PER_STEP, SOLVENCY_COEF,
+    FLAWLESS_REQUIRES_CROWN, LOW_ELIXIR_RENT, MAX_ELIXIR_PER_STEP, SOLVENCY_COEF,
     SOLVENCY_ENABLED, SPELL_VALUE_ANNEAL_EPISODES,
     SPELL_VALUE_ANNEAL_START, W_BLDG, W_ELIXIR_OVERFLOW, W_ELIXIR_TRADE,
     W_FLAWLESS_DEFENSE, W_LETHAL_SPELL, W_SPELL_VALUE_FINAL,
@@ -205,6 +205,9 @@ def compute_shaping(stats, prev_stats, gamma, w_bldg=W_BLDG, w_troops=W_TROOPS,
                + w_troops * (enemy_troops_damage - ally_troops_damage)
                + w_elixir * enemy_elixir_spent
                - w_overflow * overflow)
+    if LOW_ELIXIR_RENT:
+        shaping = shaping - LOW_ELIXIR_RENT * np.maximum(
+            0.0, SOLVENCY_RESERVE - np.asarray(stats["team0_elixir_current"], np.float32)) / SOLVENCY_RESERVE
 
     # A step that straddles an auto-reset is not a transition.
     shaping = np.where(auto_reset_mask(stats, prev_stats), 0.0, shaping)

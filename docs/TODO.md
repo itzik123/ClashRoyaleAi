@@ -29,13 +29,91 @@ Rules that apply to every item below:
 
 ---
 
-## P0. Real phone / live app integration — HIGH PRIORITY, not started (added 2026-11-10)
+## P0. Real phone / live app integration — HIGH PRIORITY, IN PROGRESS: live on an emulator over adb, no physical phone yet (added 2026-11-10)
 
 **Goal:** the bot plays Clash Royale running on a PHYSICAL Android phone. It
 captures the live screen, feeds the perception and decision loop, and taps
 its decisions back, fast enough to play a real-time match.
 
-**Where things stand.** Every live piece exists, but is built and measured
+**Status, 2026-12-20 (read this first; the table below is the 2026-11-10 plan).**
+The loop now runs LIVE with `--act` on a 720x1280 Android EMULATOR (MuMu on an
+Apple M4 Mac) in Training Camp, driven over plain adb. Several live sessions
+are on record by name in the code (`live_182336` 2026-12-08, `live_195132`,
+`live_200620`, `live_2116`, `live_213510`, `live_231228`). What landed for it:
+
+- `capture/adb.py` `AdbSource` (`mvp_loop.py --adb SERIAL`): raw
+  `exec-out screencap` without `-p`, ~120 ms/frame on MuMu against ~295 ms
+  with PNG. This revives the screencap route the table rejected (1.4-4.9 s on
+  BlueStacks), so re-measure it on a phone.
+- `actuator.py` finds platform-tools `adb` on PATH before `HD-Adb.exe`.
+- `live/unit_stabilizer.py` (side/ghost/flicker/phantom fixes),
+  `live/opponent_tracker.py` (opponent elixir from units appearing),
+  `live/finisher.py` (Log/Rocket on a confirmed low tower),
+  `live/hybrid_policy.py` (`--policy hybrid`: net proposes, simulator checks).
+  Its docstring cites `docs/ppo_handoff_and_live_search.md`, which is NOT in the
+  repo.
+- 720x1280 readers: tower HP cross-checked numeral + bar, king HP, log bait hand
+  templates (`config/templates/deck_pool_logbait*`), test frames
+  `perception/tests/assets/live_720/`.
+- Env-selectable detector models (`CRBAB_UNITS_MODEL`, `CRBAB_SIDE_MODEL`,
+  `CRBAB_LOW_CONF`) and fine-tuned `side_ft.onnx` (tracked); `units_M_480x352_ft3.onnx`
+  is local/untracked.
+- Hero Knight ability tap wired off-by-default: `AdbActuator.tap_ability`,
+  `mvp_loop.py --ability-tap X,Y`, `NeuralPolicy.ability_wants` (head 0 = deck slot 1).
+- 2026-12-20 evaluations and checks (`../handoff/eval_20261220/`, `../handoff/upgrade_1220/REPORT.md`,
+  seeded neural argmax, minimal tactical mask, teacher 10, 48 ladder + 24 camp):
+  - **Active checkpoint**: `BEST_A.pth` stays #1 at **61/72 (0.847)** — ladder
+    37W-9L-2D (0.771, elixir 3.30), camp 24W-0L-0D (1.000, elixir 3.20). The later
+    170,860-episode self-play checkpoint (`logbait_league_v2_ppo_selfplay.pth`)
+    regressed to **35/72 (0.486)** — ladder 19W-27L-2D (0.396, elixir 5.04),
+    camp 16W-7L-1D (0.667, elixir 4.71).
+  - **0.5 s latency A/B on `BEST_A.pth`**: 1.0 s step / 1.0 s delay **0.847** >
+    0.5 s delay / 1.0 s step **0.819** (ladder 0.792, camp 0.875) > 0.5 s step +
+    0.5 s delay **0.806** (ladder 0.729, camp 0.958). Defaults stay at 1.0 s
+    (`CLASH_ACTION_DELAY_TICKS=0`).
+  - **`live/opponent_tracker.py` fixes**: same-name matching before relabel,
+    refund of 10-cap regen lost during the 3-frame confirmation lag, and match-clock
+    `elapsed` parameter. On 16-deck engine matches with perfect vision
+    (`opp_tracker_ab.txt`): knowable-body MAE **2.50 -> 2.34** (1.0 s) and
+    **1.87 -> 1.78** (0.5 s); true-elixir MAE **2.56 -> 2.68** (1.0 s) and
+    **3.00 -> 3.10** (0.5 s), dominated by invisible enemy spells.
+- 2026-12-21 Training Camp live test, 2 games (`live_neural_ability_1221_g1/g2`,
+  vs Trainer Cheddar II, `--policy neural --no-tactical --ability-tap auto --act`, `BEST_A.pth`):
+  - Game 1 **lost 0:3** (165 s, 24 placements, mean elixir 3.03). Game 2 was
+    **1:1 just before the end**, our lowest tower 4152 HP vs their 429 (187 s,
+    32 placements, mean elixir 3.30; the end screen was not captured).
+  - **Ability button reader passed live**: g1 ready 26 / dim 12 / absent 94,
+    g2 ready 76 / dim 18 / absent 69. All 30 dim frames had elixir < 2, so "dim"
+    means "cannot afford the 2-elixir ability", not cooldown. The button
+    false-positive drop worked (1 Battle Ram/Hog box near it in g1, 0 in g2).
+  - **But 0 ability taps**: on 81 ready + no-op decisions, BEST_A's ability head
+    argmax never chose "activate". Offline replay of both step logs through
+    `NeuralPolicy` (now logged live as `ability_probs`): P(activate) on ready
+    decisions n=102, min 0.063 / median 0.134 / p90 0.229 / max 0.326 (all
+    decisions n=295: max 0.361, none >= 0.5). Learned but consistently below 0.5;
+    neither a near miss nor an untrained head (< 0.05). The firing rule is a
+    decision to make (sampling vs a rule keyed on `ability_btn == ready`, which
+    already implies the Hero is alive, off cooldown and affordable; do not key it
+    on detecting our own Hero Knight, which ft3 misses).
+  - **New bugs**: (a) tower HP misreads late in g2: the destroyed enemy left
+    Princess read 0.67 and the living enemy King 0.0185 (really 5405 HP), which
+    could fire the finisher wrongly; (b) our own units are often not detected
+    after a confirmed placement (unit NO / ledger YES 18 of 23 in g1, 19 of 30 in g2).
+
+Still open: nothing has run on a PHYSICAL phone, and the pass criteria below
+(decision rate, board age p95, placement cross-tab) have not been recorded for
+the emulator runs in this file. Parts 1-3 below are partly met for the
+emulator; part 4 is unmeasured. Also still open for the live emulator loop:
+(1) Hero Knight `--ability-tap auto` is calibrated (2026-12-21,
+`live/ability_button.py`, 203 frames read 54 ready / 15 dim / 134 absent) and
+verified live, but the net never fires it (above): decide the firing rule;
+(2) the tower HP misreads above; (3) `ft4` detector
+fine-tuning for small units (Bats/Firecracker) is blocked — the `ft3` training
+materials (`handoff/yolo/`, `yolo-venv`, base `.pt`, and original `live_logs`
+frames) are absent from both local disk and SSD backup, so fresh live frames,
+~60 labels, base `.pt`, and `ultralytics` are needed.
+
+**Where things stood on 2026-11-10.** Every live piece exists, but is built and measured
 against the BlueStacks EMULATOR on the Windows box. Nothing has run against a
 phone, and nothing has run live at all since the teacher policy landed (item 0:
 "live dry run pending"). **Do item 0's emulator dry run first.** It separates
@@ -886,7 +964,7 @@ a checkpoint.
 
 ---
 
-## 0. Stage 2: the live teacher-as-agent loop — BUILT and dry-run 2026-11-09, live run pending
+## 0. Stage 2: the live teacher-as-agent loop — BUILT and dry-run 2026-11-09; live runs on an emulator since 2026-12 (see P0)
 
 **Both modules exist, are wired as `--policy teacher`, and are tested against
 the real engine** (23 cases in `perception/tests/test_live_teacher_policy.py`,

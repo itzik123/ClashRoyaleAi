@@ -20,7 +20,9 @@ from clashroyalebuildabot.namespaces.units import Position, UnitDetection
 
 
 class UnitDetector(OnnxDetector):
-    MIN_CONF = 0.3
+    # CRBAB_LOW_CONF (e.g. 0.15) also emits weaker boxes; live/unit_stabilizer lets one below
+    # its BIRTH_CONF (= this 0.3) only continue a track. Off by default.
+    MIN_CONF = float(os.environ.get("CRBAB_LOW_CONF") or 0.3)
     UNIT_Y_START = 0.05
     UNIT_Y_END = 0.80
 
@@ -28,8 +30,9 @@ class UnitDetector(OnnxDetector):
         super().__init__(model_path)
         self.cards = cards
 
+        # CRBAB_SIDE_MODEL: side_ft.onnx (2026-12-12) read our goblins/Inferno as enemy less often.
         self.side_detector = SideDetector(
-            os.path.join(MODELS_DIR, "side.onnx")
+            os.environ.get("CRBAB_SIDE_MODEL") or os.path.join(MODELS_DIR, "side.onnx")
         )
         self.possible_ally_names = self._get_possible_ally_names()
 

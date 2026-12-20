@@ -136,7 +136,8 @@ def settings_drift(saved, current):
 # Weights-only snapshots of past policies for pipeline 2's PFSP pool, saved
 # throughout a run. Timestamp-prefixed because both pipelines write here on
 # unrelated episode scales, and the pool is ordered by save time.
-HISTORICAL_CHECKPOINT_DIR = run_path("historical_checkpoints")
+# CLASH_HISTORICAL_DIR keeps a side run (a league exploiter) out of the main pool.
+HISTORICAL_CHECKPOINT_DIR = run_path(os.environ.get("CLASH_HISTORICAL_DIR", "historical_checkpoints"))
 
 # MIN_OPPONENT_AGE_EPISODES in train_selfplay.py is kept at 3x this value;
 # change them together. Denser snapshots dilute every opponent's PFSP share and

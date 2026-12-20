@@ -6,7 +6,7 @@ residue; the tower term's acts as a tower-margin bonus of roughly 10-17% of the
 +/-1 outcome.
 
 Deliberately biasing: W_TOWER_DESTROYED, W_FLAWLESS_DEFENSE,
-W_WIN_CONDITION_DAMAGE, W_SPELL_VALUE_START and DRAW_PENALTY. Each exists
+W_WIN_CONDITION_DAMAGE, W_SPELL_VALUE_START, LOW_ELIXIR_RENT and DRAW_PENALTY. Each exists
 because the policy-invariant version left pure defence optimal.
 
 Keep an episode's shaping sum comparable to the terminal +/-1.
@@ -84,3 +84,8 @@ SPELL_VALUE_ANNEAL_START = int(os.environ.get("CLASH_SPELL_ANNEAL_START", 0))
 # env-overridable for ablations.
 SOLVENCY_ENABLED = os.environ.get("CLASH_SOLVENCY", "1") != "0"
 SOLVENCY_COEF = float(os.environ.get("CLASH_SOLVENCY_COEF", W_SOLVENCY))
+
+# Per-step rent for sitting below the solvency reserve. NOT potential-based on
+# purpose: the PBRS solvency term telescopes away and left 1-3 cost spam at a
+# mean bar of 2.0 (2026-12-08, ep 282k). Off (0) unless CLASH_LOW_ELIXIR_RENT.
+LOW_ELIXIR_RENT = float(os.environ.get("CLASH_LOW_ELIXIR_RENT", 0.0))

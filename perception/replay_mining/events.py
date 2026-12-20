@@ -80,14 +80,14 @@ def ego_events(episode, transform) -> list[Event]:
     return out
 
 
-def opponent_events(episode, transform) -> list[Event]:
-    """Infer opponent placements from first-appearances of their bodies."""
+def opponent_events(episode, transform, team: int = 1) -> list[Event]:
+    """Infer `team`'s placements (default the opponent) from first-appearances of their bodies."""
     n = episode.n_frames
     present: list[dict[str, tuple[float, float]]] = []
     for s in episode.state[:episode.n_frames]:
         cur: dict[str, list[tuple[float, float]]] = {}
         for u in s["unit_infos"]:
-            if u["cls"] is None or u["xy"] is None or u.get("bel") != 1:
+            if u["cls"] is None or u["xy"] is None or u.get("bel") != team:
                 continue
             nm = episode.idx2unit[u["cls"]]
             if nm in NON_BODY_CLASSES:
@@ -114,7 +114,7 @@ def opponent_events(episode, transform) -> list[Event]:
             if card is None:
                 continue
             x, y = transform.to_engine(*xy)
-            out.append(Event(episode.seconds_at(i), 1, card, x, y, inferred=True))
+            out.append(Event(episode.seconds_at(i), team, card, x, y, inferred=True))
         for nm in present[i]:
             last_seen[nm] = i
     return out

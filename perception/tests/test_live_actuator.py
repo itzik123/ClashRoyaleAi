@@ -348,3 +348,20 @@ def test_it_falls_back_to_input_tap_without_the_device(tmp_path):
         assert actuator.backend == "input-tap"
     finally:
         actuator.close()
+
+
+def test_no_placement_tap_can_land_on_the_training_camp_exit_button():
+    from live.actuator import AdbActuator, Tap, clear_of_exit, engine_tile_centre
+    assert clear_of_exit(Tap(68, 1085)) == Tap(68, 1010)
+    assert clear_of_exit(Tap(300, 1085)) == Tap(300, 1085)       # not the button
+    every_tile = [engine_tile_centre(x, y) for x in range(18) for y in range(34)]
+    assert all(clear_of_exit(t) == t for t in every_tile)        # no tile reaches it today
+    act = AdbActuator(dry_run=True)
+    _card, target = act.play_pixel(0, 68, 1085)
+    assert target == Tap(68, 1010)
+
+
+def test_an_ability_tap_is_one_tap_and_a_dry_run_sends_nothing():
+    from live.actuator import AdbActuator, Tap
+    a = AdbActuator(dry_run=True)
+    assert a.tap_ability(Tap(600, 1050)) and a.taps == [Tap(600, 1050)]

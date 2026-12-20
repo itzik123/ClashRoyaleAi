@@ -70,6 +70,24 @@ LADDER_SCHEDULE_KWARGS = {
 }
 
 
+def engine_phase_schedule(multiplier_at_tick, horizon_s: float = 600.0) -> PhaseSchedule:
+    """The engine's own elixir schedule (`elixir_multiplier_at_tick`, bound from
+    GameManager::elixirMultiplierAtTick) as a PhaseSchedule, so no boundary is
+    restated here. Scans whole ticks; the engine changes multiplier on a tick.
+    """
+    double = triple = None
+    for tick in range(seconds_to_ticks(horizon_s)):
+        m = float(multiplier_at_tick(tick))
+        if double is None and m >= 2.0:
+            double = tick / TICKS_PER_SECOND
+        if m >= 3.0:
+            triple = tick / TICKS_PER_SECOND
+            break
+    if double is None:
+        raise ValueError(f"engine never reaches double elixir within {horizon_s} s")
+    return PhaseSchedule(double_elixir_at_s=double, triple_elixir_at_s=triple,
+                         overtime_at_s=None)
+
 @dataclass
 class MatchClock:
     """Converts capture time to match time, and match time to ticks."""

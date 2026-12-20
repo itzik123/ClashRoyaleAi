@@ -157,6 +157,16 @@ def _badge_mask(rgb_window: np.ndarray, ally: bool,
     return hue & (s > BADGE_MIN_SAT) & (v > BADGE_MIN_VAL)
 
 
+def _digit_pixels(patch: np.ndarray) -> np.ndarray:
+    """The level digit: white, or yellow on a max-level (16) badge. live_182336
+    frame 541 had five blue "16" badges over our Goblin Gang, all dropped as
+    digitless because their digits are yellow (rgb ~240,220,60)."""
+    p = patch.astype(np.int16)
+    white = p.mean(axis=-1) >= 225
+    yellow = (p[..., 0] >= 200) & (p[..., 1] >= 180) & (p[..., 2] < 130)
+    return white | yellow
+
+
 @dataclass(frozen=True)
 class Badge:
     """One level badge found in a frame, with the bar beside it."""
@@ -215,9 +225,8 @@ def find_badges(frame) -> list[Badge]:
                 patch = arr[by:by + bh, bx:bx + bw]
                 if patch.size == 0:
                     continue
-                grey = patch.astype(np.int16).mean(axis=-1)
-                if int((grey >= 225).sum()) < BADGE_MIN_DIGIT_PIXELS:
-                    continue      # no white level digit -> not a badge
+                if int(_digit_pixels(patch).sum()) < BADGE_MIN_DIGIT_PIXELS:
+                    continue      # no level digit -> not a badge
                 hp, found = _bar_beside(arr, bx + bw, by, bh, ally, scale)
                 out.append(Badge(bx, by, bw, bh, ally, hp, found))
     return out
@@ -359,3 +368,32 @@ def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
     padded = np.concatenate(([False], mask, [False]))
     edges = np.flatnonzero(padded[1:] != padded[:-1])
     return list(zip(edges[::2], edges[1::2]))
+
+
+# Team colour from the strip just above a unit box, where its level badge and
+# bar sit. Not the body: a deploy clock is red over our own fresh units.
+COLOUR_MIN_PIXELS = 12       # at CALIBRATION_WIDTH; a badge is ~400 px
+COLOUR_DOMINANCE = 2.0
+
+
+def team_color_above_box(arr, bbox, scale: float = 1.0) -> int | None:
+    """0 (blue), 1 (red) or None, from badge-hue pixels in rows
+    y0 - 0.35h - 8 .. y0 + 0.05h. The strip reaches BADGE_MAX_SIDE further left
+    than the box, since the badge sits left of the bar (MATCH_DX)."""
+    import cv2  # noqa: PLC0415
+
+    x0, y0, x1, y1 = bbox
+    h = y1 - y0
+    top, bot = max(0, int(y0 - 0.35 * h - 8 * scale)), min(arr.shape[0], int(y0 + 0.05 * h) + 1)
+    left, right = max(0, int(x0 - BADGE_MAX_SIDE * scale)), min(arr.shape[1], int(x1) + 1)
+    if bot <= top or right <= left:
+        return None
+    hsv = cv2.cvtColor(np.ascontiguousarray(arr[top:bot, left:right, :3]), cv2.COLOR_RGB2HSV)
+    blue = int(_badge_mask(None, True, hsv).sum())
+    red = int(_badge_mask(None, False, hsv).sum())
+    floor = COLOUR_MIN_PIXELS * scale * scale
+    if blue >= floor and blue >= COLOUR_DOMINANCE * red:
+        return 0
+    if red >= floor and red >= COLOUR_DOMINANCE * blue:
+        return 1
+    return None

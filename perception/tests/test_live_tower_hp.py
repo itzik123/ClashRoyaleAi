@@ -82,18 +82,38 @@ def test_one_misread_cannot_set_the_ceiling():
     assert out["opp_princess_left"].hp_fraction == pytest.approx(1800 / 2030)
 
 
-def test_an_unreadable_numeral_keeps_the_bar_reading():
-    t = tracker({"opp_princess_left": [2030, 2030, None]})
-    t.read(FRAME, fallback())
-    t.read(FRAME, fallback())
-    out = t.read(FRAME, fallback())
-    assert out["opp_princess_left"] is BAR
+def test_an_unreadable_numeral_keeps_the_last_numeral_reading():
+    """A healthy tower whose numeral is hidden keeps its last value, never the
+    bar's 1.0 (live_2116: 0.10 -> 1.0), and is not latched destroyed."""
+    t = tracker({"opp_princess_left": [2030, 2030] + [None] * 20})
+    for _ in range(22):
+        out = t.read(FRAME, fallback())
+    assert out["opp_princess_left"].hp_fraction == pytest.approx(1.0)
     assert not out["opp_princess_left"].destroyed
+
+
+def test_hp_never_rises_within_a_match():
+    t = tracker({"opp_princess_left": [2030, 2030, 1500, 2030, 9044]})
+    for _ in range(5):
+        out = t.read(FRAME, fallback())
+    assert out["opp_princess_left"].hp_fraction == pytest.approx(1500 / 2030)
+
+
+def test_a_low_tower_whose_numeral_vanishes_is_latched_destroyed():
+    from live.tower_hp import LATCH_MISSES
+    t = tracker({"own_princess_left": [4858, 4858, 486, 486] + [None] * LATCH_MISSES
+                 + [4858]})
+    for _ in range(4 + LATCH_MISSES):
+        out = t.read(FRAME, fallback())
+    assert out["own_princess_left"].destroyed and out["own_princess_left"].hp_fraction == 0.0
+    out = t.read(FRAME, fallback())          # a later full reading cannot revive it
+    assert out["own_princess_left"].destroyed
 
 
 def test_a_frame_the_templates_do_not_fit_is_not_read():
     t = tracker({"opp_princess_left": [2030] * 4})
-    wrong = np.zeros((1280, 720, 3), np.uint8)
+    # 720x1280 is read through NATIVE_ROIS since 2026-12-07; this size is not.
+    wrong = np.zeros((1080, 600, 3), np.uint8)
     for _ in range(3):
         assert t.read(wrong, fallback())["opp_princess_left"] is BAR
     assert t.numeral_reads == 0
@@ -167,9 +187,127 @@ def test_a_repeated_misread_below_any_real_tower_is_not_a_maximum():
 
 
 def test_a_damaged_tower_still_reads_below_the_floor():
-    """The floor bounds the ceiling, not the reading: 64 HP left is real."""
-    t = tracker({"opp_princess_left": [1750, 1750, 64]})
-    t.read(FRAME, fallback())
-    t.read(FRAME, fallback())
+    """The floor bounds the ceiling, not the reading: 64 HP left is real. A drop
+    this large is taken on the second agreeing reading (digit-drop guard)."""
+    t = tracker({"opp_princess_left": [1750, 1750, 64, 64]})
+    for _ in range(3):
+        out = t.read(FRAME, fallback())
+    assert out["opp_princess_left"].hp_fraction == pytest.approx(1.0)
     out = t.read(FRAME, fallback())
     assert out["opp_princess_left"].hp_fraction == pytest.approx(64 / 1750)
+
+
+# --- 720x1280: numeral cross-checked against the bar's pixels (2026-12-08) ---
+
+def _jpg(name):
+    from PIL import Image
+    return np.array(Image.open(_ASSETS / "live_720" / name).convert("RGB"))
+
+
+def test_bar_fraction_reads_full_damaged_and_missing_bars():
+    from live.tower_hp import bar_fraction
+    full = _jpg("full_2116_000354.jpg")
+    for name in FIELDS:
+        assert bar_fraction(full, name) == pytest.approx(1.0, abs=0.02), name
+    damaged = _jpg("damaged_213510_001205.jpg")         # enemy right prints 3312 of 4858
+    assert bar_fraction(damaged, "opp_princess_right") == pytest.approx(3312 / 4858, abs=0.04)
+    down = _jpg("owndown_213510_001239.jpg")            # both our Princesses are rubble
+    assert bar_fraction(down, "own_princess_left") is None
+    assert bar_fraction(down, "own_princess_right") is None
+
+
+def test_cross_checked_track_needs_agreement_twice_and_a_confirmed_low_to_destroy():
+    from live.tower_hp import DESTROY_MISSES, _CrossCheckedTrack
+    t = _CrossCheckedTrack()
+    assert t.update(None, None).hp_fraction == 1.0       # untouched: full
+    for _ in range(10):                                  # a full tower that vanishes is not destroyed
+        assert not t.update(None, None).destroyed
+    # A numeral misread ("3312" -> 0.02) against a bar still at 0.68: never taken.
+    for _ in range(5):
+        assert t.update(0.02, 0.68).hp_fraction == 1.0
+    assert t.update(0.68, 0.68).hp_fraction == 1.0       # agreeing once is pending
+    for _ in range(2):                                   # a 0.32 drop needs four reads in a row
+        assert t.update(0.68, 0.68).hp_fraction == 1.0
+    assert t.update(0.68, 0.69).hp_fraction == pytest.approx(0.68)
+    for _ in range(10):                                  # confirmed 0.68 then gone: still alive
+        assert not t.update(None, None).destroyed
+    for _ in range(4):
+        t.update(0.2, 0.21)
+    assert t.confirmed == pytest.approx(0.2)
+    for i in range(DESTROY_MISSES - 1):
+        assert not t.update(None, None).destroyed
+    assert t.update(None, None).destroyed
+    assert t.update(0.9, 0.9).destroyed                  # a latch is final
+
+
+def test_hp_never_rises_on_the_cross_checked_path():
+    from live.tower_hp import _CrossCheckedTrack
+    t = _CrossCheckedTrack()
+    for _ in range(4):
+        t.update(0.5, 0.5)
+    t.update(0.9, 0.9); t.update(0.9, 0.9)
+    assert t.confirmed == pytest.approx(0.5)
+
+
+def test_a_mid_hp_tower_that_vanishes_long_enough_is_destroyed():
+    """Balloon death bomb: confirmed 0.40, then rubble. Needs the longer run."""
+    from live.tower_hp import DESTROY_MISSES_WIDE, _CrossCheckedTrack
+    t = _CrossCheckedTrack()
+    for _ in range(4):
+        t.update(0.4, 0.41)
+    for _ in range(DESTROY_MISSES_WIDE - 1):
+        assert not t.update(None, None).destroyed
+    assert t.update(None, None).destroyed
+
+
+def test_own_tower_confirms_from_three_equal_bars_without_a_numeral():
+    from live.tower_hp import _CrossCheckedTrack
+    t = _CrossCheckedTrack(bar_only=True)
+    t.update(None, 0.70)                       # one occluded frame (an emote over the bar)
+    assert t.update(None, 1.0).hp_fraction == 1.0
+    for _ in range(2):
+        assert t.update(None, 0.76).hp_fraction == 1.0
+    assert abs(t.update(None, 0.765).hp_fraction - 0.765) < 1e-9
+    opp = _CrossCheckedTrack()                 # enemy towers still need the numeral
+    for _ in range(5):
+        assert opp.update(None, 0.5).hp_fraction == 1.0
+
+
+def test_a_big_drop_needs_four_consecutive_agreeing_reads():
+    """live_191941: 0.476 -> 0.0148 in one second. Real that time (72 HP on
+    screen), but one bad pair must not feed the Rocket finisher."""
+    from live.tower_hp import BIG_DROP_CONFIRMS, _CrossCheckedTrack
+    t = _CrossCheckedTrack()
+    for _ in range(4):
+        t.update(0.476, 0.476)
+    assert t.confirmed == pytest.approx(0.476)
+    for _ in range(BIG_DROP_CONFIRMS - 1):               # three in a row: not yet
+        assert t.update(0.015, 0.015).hp_fraction == pytest.approx(0.476)
+    t.update(None, 0.40)                                 # the run breaks: start over
+    for _ in range(BIG_DROP_CONFIRMS - 1):
+        assert t.update(0.015, 0.015).hp_fraction == pytest.approx(0.476)
+    assert t.update(0.015, 0.015).hp_fraction == pytest.approx(0.015)
+
+
+def test_a_small_drop_still_confirms_on_two_reads():
+    from live.tower_hp import _CrossCheckedTrack
+    t = _CrossCheckedTrack()
+    t.update(0.80, 0.80)
+    assert t.update(0.80, 0.81).hp_fraction == pytest.approx(0.80)
+
+
+def test_a_false_latch_revives_when_bar_and_numeral_agree_again():
+    """argmax_1434_g2: a card banner hid a 396-HP Princess ~1 s, the track latched
+    it destroyed, and the finisher never fired at it for the last 90 s."""
+    from live.tower_hp import DESTROY_MISSES, REVIVE_READS, _CrossCheckedTrack
+    t = _CrossCheckedTrack()
+    for _ in range(4):
+        t.update(0.16, 0.15)
+    for _ in range(DESTROY_MISSES):
+        t.update(None, None)
+    assert t.update(None, None).destroyed
+    assert t.update(0.08, 0.30).destroyed                # disagreeing reads never revive
+    for _ in range(REVIVE_READS - 1):
+        assert t.update(0.08, 0.07).destroyed
+    back = t.update(0.08, 0.07)
+    assert not back.destroyed and back.hp_fraction == pytest.approx(0.08)

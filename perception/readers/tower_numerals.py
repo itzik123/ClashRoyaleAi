@@ -89,7 +89,8 @@ def ink_channel(patch: np.ndarray) -> np.ndarray:
     return patch
 
 
-def split_digits(patch: np.ndarray, min_height_frac: float = 0.45) -> list[np.ndarray]:
+def split_digits(patch: np.ndarray, min_height_frac: float = 0.45,
+                 extra: int = 0) -> list[np.ndarray]:
     """Split a numeral patch into digit cells by column projection.
 
     Returns however many it finds; asserting a count would fail on exactly the
@@ -98,8 +99,8 @@ def split_digits(patch: np.ndarray, min_height_frac: float = 0.45) -> list[np.nd
     width rule (which would also drop a narrow "1").
     """
     patch = ink_channel(patch)
-    if patch.size == 0:
-        return []
+    if patch.size == 0 or int(patch.max()) == int(patch.min()):
+        return []                       # no contrast, no ink
     h, w = patch.shape
     _score, ink = cv2.threshold(patch, 0, 255,
                                 cv2.THRESH_BINARY + cv2.THRESH_OTSU)
@@ -117,6 +118,24 @@ def split_digits(patch: np.ndarray, min_height_frac: float = 0.45) -> list[np.nd
             start = None
     if start is not None:
         runs.append((start, w))
+
+    # Outlined glyphs can touch (the 720x1280 blue bar's "4036" segmented as
+    # "4|036"), so a run about two glyphs wide is cut into equal parts. A glyph
+    # is ~0.78 of the patch height wide; a narrow "1" never reaches 1.5 of that.
+    unit = 0.78 * h
+    split = []
+    for a, b in runs:
+        n = int(round((b - a) / unit))
+        if (b - a) >= (1.5 if extra <= 0 else 1.2) * unit:
+            # `extra` lets the caller try one more/fewer cut: a narrow "7"
+            # touching its neighbours made "674" read as "64" (live_2116).
+            n = max(2, n + extra)
+        if n >= 2:
+            edges = np.linspace(a, b, n + 1).round().astype(int)
+            split += list(zip(edges[:-1], edges[1:]))
+        else:
+            split.append((a, b))
+    runs = split
 
     cells = []
     for a, b in runs:
@@ -138,11 +157,33 @@ class TowerNumeralReader:
         # ink_channel).
         gray = native_frame
         nh, nw = gray.shape[:2]
-        x1, y1, x2, y2 = numeral_roi(bar_bbox, (nw, nh), detector_size)
+        return self.read_roi(gray, numeral_roi(bar_bbox, (nw, nh), detector_size))
+
+    def read_roi(self, gray, roi) -> TowerNumeralReading:
+        """Read the numeral inside an explicit native-pixel box."""
+        x1, y1, x2, y2 = roi
         if x2 <= x1 or y2 <= y1:
             return TowerNumeralReading(None, "", 0.0)
 
-        cells = split_digits(gray[y1:y2, x1:x2])
+        # Try the glyph count as estimated, then one more / one fewer cut.
+        # Prefer readings with no cell wider than ~1.2 glyphs (an unsplit pair
+        # such as "74" classifies as one digit at full confidence), then the
+        # most confident; ties keep the estimate.
+        wide = 1.2 * 0.78 * (y2 - y1)
+        best, best_key, fallback = None, None, None
+        for extra in (0, 1, -1):
+            cells = split_digits(gray[y1:y2, x1:x2], extra=extra)
+            r = self._classify(cells)
+            if fallback is None:
+                fallback = r
+            if not r.measured:
+                continue
+            key = (all(c.shape[1] <= wide for c in cells), r.confidence)
+            if best_key is None or key > best_key:
+                best, best_key = r, key
+        return best if best is not None else fallback
+
+    def _classify(self, cells) -> TowerNumeralReading:
         if not cells:
             return TowerNumeralReading(None, "", 0.0)
 
