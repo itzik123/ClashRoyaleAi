@@ -773,6 +773,36 @@ Princess Tower still deals **92 per pulse, 736 in total**, 4.4x the real 168.
 That was before item 32 shipped; the same instrument now reads **21 a pulse,
 168 in all**.
 
+### Addendum 2026-12-07: what it costs the log bait deck (code read only, nothing changed)
+
+Rocket (id 30) and The Log (id 33) still carry no `withCrownTowerDamage`, so both hit
+a Crown Tower for their full troop damage. As a share of a Princess Tower (the
+engine's 2534; real level 11 is 3052, and level 16 is 4858, with card and tower
+scaling together, so the share holds at any matched level):
+
+| per cast | engine | real (Jun 2026 values) | engine / real |
+|---|---|---|---|
+| Rocket | 1485 / 2534 = **58.6%** | 342 / 3052 = **11.2%** | 5.2x |
+| The Log | 269 / 2534 = **10.6%** | 35 / 3052 = **1.15%** | 9.2x |
+
+So the engine's tower-kill windows are not the real ones: two Rockets take a full
+Princess Tower here (real: nine), and a tower at 20% HP dies to a Rocket in the
+engine but survives one in the real game (level 16: ~970 HP left vs ~550 per Rocket).
+Both cards are in the current log bait deck, so the PPO policy and the live
+mirror (`perception/live/mirror.py` sets HP as a FRACTION of the engine maximum,
+and `hybrid_policy.py` scores rollouts on it) both overrate finishing a tower
+with spells. The fix is item 29's option A for two more cards, `.withCrownTowerDamage`
+at the real level-11 values (342, 35; or 284 / 29 to keep the real share against
+the engine's 2534 tower). GAMEPLAY-AFFECTING; needs sign-off, and it changes the
+objective of the run in flight.
+
+**APPLIED 2026-12-07 on the user's sign-off, for every damaging spell.** `CardRegistry::crownTower(level11)` scales the
+published level-11 Crown Tower value by the engine's tower ratio (2534/3052, King 4008/4824, both 0.83). Measured on the
+rebuilt module, one cast on a Princess Tower: Rocket 284 (11.21%), The Log 29 (1.14%), Fireball 132, Zap 40, Arrows 63,
+Poison 136 (17 a pulse, was 21: same scaling), Lightning 220, Giant Snowball 37. Barbarian Barrel (and Hero), Goblin Curse,
+Void, Tornado and Royal Delivery have no published figure here and use ~25% of troop damage (marked "est."). C++ suite:
+737 cases, 736 pass, 1 expected failure. GAMEPLAY-AFFECTING: no win rate from before this date carries over.
+
 ---
 
 ## Item 30 — three spawned/secondary Spear-Goblin-type units cannot hit air

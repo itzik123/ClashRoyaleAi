@@ -382,7 +382,7 @@ TEST_CASE("Evolved Bats spawn at 122 and heal 38 twice per attack, 0.5 s apart, 
 
 // ---------------- 32i + 32k + 32l + item 29: Poison ----------------
 
-TEST_CASE("Poison pulses exactly 1 s apart, 21 to a Crown Tower, and reaches a unit overlapping its edge",
+TEST_CASE("Poison pulses exactly 1 s apart, 17 to a Crown Tower, and reaches a unit overlapping its edge",
           "[item32][poison][regression]") {
     SECTION("cadence and troop damage") {
         Match m;
@@ -394,13 +394,13 @@ TEST_CASE("Poison pulses exactly 1 s apart, 21 to a Crown Tower, and reaches a u
         for (size_t i = 1; i < ticks.size(); ++i) REQUIRE(ticks[i] - ticks[i - 1] == 10); // was 11
         REQUIRE(target->hp == 100000 - 8 * 92);
     }
-    SECTION("a Crown Tower takes 21 a pulse") {
+    SECTION("a Crown Tower takes 17 a pulse (21 at level 11, scaled to the engine's level-9 towers)") {
         Match m;
         auto tower = m.princessTower(1, ArenaLayout::LEFT_LANE_X);
         const int before = tower->hp;
         m.spawnCard(POISON, tower->position.x, tower->position.y, 0);
         m.step(100);
-        REQUIRE(before - tower->hp == 8 * 21);
+        REQUIRE(before - tower->hp == 8 * 17);
     }
     SECTION("hitbox overlap: a troop centred 3.6 out is inside, one at 3.95 is not") {
         Match m;

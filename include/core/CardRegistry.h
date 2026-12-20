@@ -1,4 +1,5 @@
 #pragma once
+#include <cmath>
 #include <string>
 #include <functional>
 #include <unordered_map>
@@ -122,6 +123,16 @@ private:
         s.hp = hp; s.symbol = symbol; s.attackRange = attackRange;
         s.damage = damage; s.attackCooldown = attackCooldown;
         return s;
+    }
+
+    // Crown Tower damage at this engine's tower level (UPSTREAM_REQUESTS.md
+    // item 29, applied 2026-12-07). Card numbers here are level 11 and the
+    // towers level 9 (Princess 2534 / King 4008, real level 11: 3052 / 4824,
+    // both 0.83x), so a published level-11 Crown Tower value is scaled by that
+    // ratio: one cast then takes the same SHARE of a tower as in the real game
+    // (Rocket 284 = 11.2% of 2534, as 342 is of 3052).
+    static int crownTower(int level11) {
+        return static_cast<int>(std::lround(level11 * 2534.0 / 3052.0));
     }
 
     static CardStats spell(int id, std::string name, float cost,
@@ -632,20 +643,21 @@ private:
 
         // === Spells ===
         // Arrows: 3 volleys of 123, not one 369 hit.
-        add(spell(3, "Arrows", 3.0f, 3.5f, 123, 10, '*').withRepeats(3, 2));
+        add(spell(3, "Arrows", 3.0f, 3.5f, 123, 10, '*').withRepeats(3, 2)
+            .withCrownTowerDamage(crownTower(25)));   // 25 a wave
         add(spell(7, "Fireball", 4.0f, 2.5f, 689, 10, 'O')
-            .withKnockback(1.0f));
-        add(spell(29, "Zap", 2.0f, 2.5f, 192, 3, 'Z'));
+            .withKnockback(1.0f).withCrownTowerDamage(crownTower(159)));
+        add(spell(29, "Zap", 2.0f, 2.5f, 192, 3, 'Z').withCrownTowerDamage(crownTower(48)));
         add(spell(30, "Rocket", 6.0f, 2.0f, 1485, 15, 'r')
-            .withKnockback(1.0f));
-        add(spell(31, "Lightning", 6.0f, 3.5f, 1057, 5, 'j'));
+            .withKnockback(1.0f).withCrownTowerDamage(crownTower(342)));
+        add(spell(31, "Lightning", 6.0f, 3.5f, 1057, 5, 'j').withCrownTowerDamage(crownTower(265)));
         // Poison: 92 damage every second for 8 s; whoever stands in it takes
         // each pulse. A Crown Tower takes 21 per pulse (168 in all: official
         // June 2026 notes, fixed in game on 26 Aug), and enemy troops inside
         // move 15% slower -- movement only, refreshed by each pulse.
         // UPSTREAM_REQUESTS.md items 29 and 32k.
         add(spell(32, "Poison", 4.0f, 3.5f, 92, 0, 'n').withRepeats(8, 10)
-            .withCrownTowerDamage(21)
+            .withCrownTowerDamage(crownTower(21))
             .withSpellOnHit(std::make_shared<MoveSlowOnHit>(10, 0.85f)));
         // The Log: ground-only, a rolling sweep of published width 3.9 and
         // range 10.1. The radius argument is unused for rollers and kept at 3.9
@@ -654,6 +666,7 @@ private:
         // pins this against ArenaLayout. Speed (1.0 tiles/tick, ~1 s for the
         // roll) and knockback (0.8) are not sourced.
         add(spell(33, "The Log", 2.0f, 3.9f, 269, 8, 'o')
+            .withCrownTowerDamage(crownTower(35))
             .withGroundOnly()
             .withRollingSweep(10.1f, 3.9f, 1.0f, 0.8f));
 
@@ -954,33 +967,42 @@ private:
         // === Spells (expansion) ===
         add(spell(100, "Giant Snowball", 2.0f, 2.5f, 179, 8, '!')
             .withSpellOnHit(std::make_shared<FreezeOnHit>(15, 0.5f))
-            .withKnockback(1.0f));
+            .withKnockback(1.0f).withCrownTowerDamage(crownTower(45)));
         // Barbarian Barrel: rolls 4.5 tiles at width 2.6 (published), and its
         // Barbarian spawns where the barrel stops. No knockback: the real
         // barrel does not throw what it rolls over. Cast on its own side only,
         // unlike The Log's river allowance (UPSTREAM_REQUESTS.md item 32n).
+        // Crown Tower values marked "est." below have no published figure in
+        // the notes item 29 holds: ~25% of troop damage, the share the
+        // published spells sit at (Fireball 23%, Zap 25%, Rocket 23%).
         add(spell(101, "Barbarian Barrel", 2.0f, 2.5f, 232, 8, '#')
+            .withCrownTowerDamage(crownTower(58))   // est.
             .withGroundOnly()
             .withOwnSideOnly()
             .withRollingSweep(4.5f, 2.6f, 0.5f, 0.0f)
             .withSpellSpawn(std::make_shared<PeriodicSpawnEffect>(barbarianBarrelBarbarianStats())));
         // Goblin Curse: only the damage over time is modelled, not the
         // damage-taken amplification or the Goblin on cursed death.
-        add(spell(102, "Goblin Curse", 2.0f, 3.0f, 43, 8, '$').withRepeats(6, 10));
+        add(spell(102, "Goblin Curse", 2.0f, 3.0f, 43, 8, '$').withRepeats(6, 10)
+            .withCrownTowerDamage(crownTower(11)));   // est.
         // Earthquake: ground-only damage over time with the 50% movement slow.
         // The real 3.5x damage against buildings is not modelled.
         add(spell(103, "Earthquake", 3.0f, 3.5f, 82, 8, '%').withRepeats(3, 10).withGroundOnly()
+            .withCrownTowerDamage(crownTower(49))   // 49 a pulse
             .withSpellOnHit(std::make_shared<FreezeOnHit>(30, 0.5f)));
         // Void: three damage tiers (340 per hit on 1 target, 160 on 2-4, 76 on
         // 5+), once per wave.
         add(spell(104, "Void", 3.0f, 2.5f, 0, 8, '&').withRepeats(3, 10)
-            .withSpellTieredDamage(340, 160, 76));
+            .withSpellTieredDamage(340, 160, 76)
+            .withCrownTowerDamage(crownTower(85)));   // est., a wave
         // Vines: only the 3 highest-HP enemies in radius. Pulling flyers to the
         // ground is not modelled.
         add(spell(105, "Vines", 3.0f, 2.5f, 135, 8, '+').withRepeats(3, 7)
-            .withSpellTopHpTargets(3));
+            .withSpellTopHpTargets(3)
+            .withCrownTowerDamage(crownTower(23)));   // 70 over 3 hits
         add(spell(106, "Tornado", 3.0f, 5.5f, 154, 8, '_')
-            .withKnockback(-1.5f)); // negative: pulls toward the centre
+            .withKnockback(-1.5f) // negative: pulls toward the centre
+            .withCrownTowerDamage(crownTower(39)));   // est.
         // Freeze: the source's damage field is treated as vestigial; the card
         // is a 4 s full stun and no damage.
         add(spell(107, "Freeze", 4.0f, 3.0f, 0, 8, '~')
@@ -1008,6 +1030,7 @@ private:
             .withSpellSpawn(std::make_shared<PeriodicSpawnEffect>(graveyardSkeletonStats())));
         // Royal Delivery: a shielded Royal Recruit plus its own landing damage.
         add(spell(111, "Royal Delivery", 3.0f, 2.0f, 438, 8, '^')
+            .withCrownTowerDamage(crownTower(110))   // est.
             .withSpellSpawn(std::make_shared<PeriodicSpawnEffect>(royalDeliveryRecruitStats())));
 
         // === Compound troops ===
@@ -1127,8 +1150,9 @@ private:
         // Zap ("Triple Shock"): three zaps instead of one. The growing radius
         // between zaps is not modelled; the 3-tick gap is not sourced.
         addEvolution(124,
-            spell(29, "Zap", 2.0f, 2.5f, 192, 3, 'Z'),
-            spell(29, "Zap", 2.0f, 2.5f, 192, 3, 'Z').withRepeats(3, 3),
+            spell(29, "Zap", 2.0f, 2.5f, 192, 3, 'Z').withCrownTowerDamage(crownTower(48)),
+            spell(29, "Zap", 2.0f, 2.5f, 192, 3, 'Z').withRepeats(3, 3)
+                .withCrownTowerDamage(crownTower(48)),
             2, 1);
 
         // Skeletons ("Never-ending Horde"): see evolvedSkeletonChildStats.
@@ -1510,10 +1534,10 @@ private:
         addEvolution(158,
             spell(100, "Giant Snowball", 2.0f, 2.5f, 179, 8, '!')
                 .withSpellOnHit(std::make_shared<FreezeOnHit>(15, 0.5f))
-                .withKnockback(1.0f),
+                .withKnockback(1.0f).withCrownTowerDamage(crownTower(45)),
             spell(100, "Giant Snowball", 2.0f, 2.5f, 179, 8, '!')
                 .withSpellOnHit(std::make_shared<FreezeOnHit>(40, 0.7f))
-                .withKnockback(-4.5f),
+                .withKnockback(-4.5f).withCrownTowerDamage(crownTower(45)),
             2, 1);
 
         // Goblin Giant ("Sack-trick"): the real knife Goblins every 2.2 s below
@@ -1681,6 +1705,7 @@ private:
         // HeroBarbarianBarrelRerollEffect.
         {
             CardStats heroBarbarianBarrelSpellStats = spell(174, "Hero Barbarian Barrel", 2.0f, 2.5f, 232, 8, '#')
+                .withCrownTowerDamage(crownTower(58))   // est., as Barbarian Barrel
                 .withGroundOnly()
                 .withOwnSideOnly()
                 .withRollingSweep(4.5f, 2.6f, 0.5f, 0.0f)
