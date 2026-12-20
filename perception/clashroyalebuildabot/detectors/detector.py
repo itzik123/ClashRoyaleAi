@@ -27,7 +27,8 @@ class Detector:
         self.card_detector = CardDetector(self.cards)
         self.number_detector = NumberDetector()
         self.unit_detector = UnitDetector(
-            os.path.join(MODELS_DIR, "units_M_480x352.onnx"), self.cards
+            # CRBAB_UNITS_MODEL: try a fine-tuned detector without replacing the shipped one
+            os.environ.get("CRBAB_UNITS_MODEL") or os.path.join(MODELS_DIR, "units_M_480x352.onnx"), self.cards
         )
         self.screen_detector = ScreenDetector()
 
