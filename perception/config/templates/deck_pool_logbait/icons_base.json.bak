@@ -1,0 +1,34 @@
+{
+  "109": {
+    "file": "card_109.png",
+    "name": "Goblin Barrel"
+  },
+  "112": {
+    "file": "card_112.png",
+    "name": "Goblin Gang"
+  },
+  "72": {
+    "file": "card_72.png",
+    "name": "Ice Spirit"
+  },
+  "28": {
+    "file": "card_28.png",
+    "name": "Inferno Tower"
+  },
+  "0": {
+    "file": "card_0.png",
+    "name": "Knight"
+  },
+  "61": {
+    "file": "card_61.png",
+    "name": "Princess"
+  },
+  "30": {
+    "file": "card_30.png",
+    "name": "Rocket"
+  },
+  "33": {
+    "file": "card_33.png",
+    "name": "The Log"
+  }
+}

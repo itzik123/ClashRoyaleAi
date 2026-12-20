@@ -195,6 +195,11 @@ class UnitObservation:
     found the badge right twice and wrong twice. Neither source dominates, so
     the disagreement is surfaced instead of silently resolved."""
 
+    team_from_color: int | None = None
+    """Team from badge-hue pixels in the strip just above the unit's box
+    (live/unit_hp.team_color_above_box), or None when neither hue dominates.
+    Read per unit even where no badge was matched."""
+
 
 @dataclass(frozen=True)
 class TowerObservation:
@@ -269,6 +274,11 @@ class GameState:
     What the ENCODER writes into the observation slot when this is None is the
     training side's decision, not perception's. Perception reports that it
     could not measure it and stops."""
+
+    opp_elixir_estimate: float | None = None
+    """The opponent's current bar (0-10) as live/opponent_tracker.OpponentTracker
+    estimates it, or None when not tracked. Feeds the mirror (live/mirror.py)
+    in place of its fixed guess; the observation never reads it."""
 
     frame_index: int = 0
     wall_time_ms: float = 0.0

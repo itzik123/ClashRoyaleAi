@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import base64
 import queue
+import shutil
 import struct
 import subprocess
 import threading
@@ -61,7 +62,8 @@ from clashroyalebuildabot.constants import (
 
 from live.adapter import TILE_Y_OFFSET
 
-ADB = Path(r"C:\Program Files\BlueStacks_nxt\HD-Adb.exe")
+# The adb on PATH (macOS + MuMu); the BlueStacks one where there is none.
+ADB = Path(shutil.which("adb") or r"C:\Program Files\BlueStacks_nxt\HD-Adb.exe")
 
 TOUCH_DEVICE = "/dev/input/event4"          # "BlueStacks Virtual Touch"
 ABS_MT_POSITION_X, ABS_MT_POSITION_Y = 53, 54
@@ -112,6 +114,19 @@ class ActuationError(RuntimeError):
 class Tap:
     x: int
     y: int
+
+
+# Training Camp's exit (X) button, bottom-left above the hand, at about
+# (68, 1085). No tile maps there (engine row 0 is y 995), so this is a
+# backstop for raw-pixel taps and a re-fitted mapping.
+EXIT_ZONE_MAX_X, EXIT_ZONE_MIN_Y = 135, 1010
+
+
+def clear_of_exit(tap: Tap) -> Tap:
+    """A placement target moved up out of the exit button's zone."""
+    if tap.x < EXIT_ZONE_MAX_X and tap.y > EXIT_ZONE_MIN_Y:
+        return Tap(tap.x, EXIT_ZONE_MIN_Y)
+    return tap
 
 
 def card_centre(slot: int) -> Tap:
@@ -275,6 +290,7 @@ class AdbActuator:
                   else tile_centre(tile_x, tile_y))
         # Recorded at intent, so `taps` is deterministic regardless of when the
         # worker runs.
+        target = clear_of_exit(target)
         self.taps.extend((card, target))
         self.last_queued = self._enqueue(card, target)
         return card, target
@@ -299,9 +315,21 @@ class AdbActuator:
         """
         card = card_centre(slot)
         target = Tap(int(px), int(py))
+        target = clear_of_exit(target)
         self.taps.extend((card, target))
         self.last_queued = self._enqueue(card, target)
         return card, target
+
+    def tap_ability(self, tap: Tap) -> bool:
+        """Queue one tap on a Champion/Hero ability button; False if dropped.
+
+        2026-12-20, code only, never run live: the button's position is not
+        calibrated (pass it in, see mvp_loop --ability-tap) and nothing reads
+        whether the button is lit, so the caller owns both.
+        """
+        self.taps.append(tap)
+        self.last_queued = self._enqueue(tap, None)
+        return self.last_queued
 
     def flush(self) -> None:
         """Block until every queued placement has been sent. For callers that
@@ -359,8 +387,9 @@ class AdbActuator:
         """One long-lived `adb shell`, so a placement pays no connection cost (~80
         ms per placement).
         """
+        # -T: no pty, so nothing echoes the script back or buffers it line by line.
         return subprocess.Popen(
-            self._adb("shell"), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            self._adb("shell", "-T"), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, bufsize=1)
 
     def _shell(self, script: str) -> None:
@@ -425,11 +454,15 @@ class AdbActuator:
             try:
                 # One `adb shell` for the whole placement; with raw touch the
                 # holds and gap happen on-device.
-                if self.raw is not None:
+                if target is None:                          # tap_ability: one tap
+                    self._shell(self.raw.tap_script(card.x, card.y) if self.raw is not None
+                                else f"input tap {card.x} {card.y}")
+                elif self.raw is not None:
                     self._shell(self.raw.placement_script(card, target))
                 else:
-                    self._shell(f"input tap {card.x} {card.y}; "
-                                f"sleep {TAP_GAP_S}; "
+                    # && : a failed card select must not send the board tap alone.
+                    self._shell(f"input tap {card.x} {card.y} && "
+                                f"sleep {TAP_GAP_S} && "
                                 f"input tap {target.x} {target.y}")
             except Exception as exc:                        # noqa: BLE001
                 # A failed tap must not kill the worker, or the loop would look

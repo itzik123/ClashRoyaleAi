@@ -73,7 +73,10 @@ from readers.hand import ICON_SHAPE, has_cost_badge, normalise_icon  # noqa: E40
 #: recordings' deck, which `tests/` and the match_practice_01 benchmark score
 #: against. Kept separate: a slot holds one of eight cards, and a sixteen-card
 #: pool would give away the design's one advantage over open-set recognition.
-DEFAULT_POOL = _ROOT / "config" / "templates" / "deck_pool_hog26"
+#: Since 2026-12-08 the default is `deck_pool_logbait_v2`, the log bait deck the
+#: agent plays (CLASH_DECK), cut from live_2116/live_213510 720x1280 frames
+#: with several variants per card (dimmed, Evolution, Hero).
+DEFAULT_POOL = _ROOT / "config" / "templates" / "deck_pool_logbait_v2"
 
 #: Below this best correlation a slot is reported `blank` rather than
 #: guessed. In-match correlations are bimodal (real matches 0.75-0.95,
@@ -125,7 +128,16 @@ class DeckPoolMissing(FileNotFoundError):
 def load_pool(directory: Path | str = DEFAULT_POOL) -> dict[str, np.ndarray]:
     """Templates keyed by CRBAB card name, from a built pool directory. The pool's
     `icons.json` keys by simulator id; `live/unit_to_card.hand_card_id_for` is
-    the one mapping between the two.
+    the one mapping between the two. One template per card (the first); see
+    `load_pool_variants` for all of them.
+    """
+    return {name: images[0] for name, images in load_pool_variants(directory).items()}
+
+
+def load_pool_variants(directory: Path | str = DEFAULT_POOL) -> dict[str, list[np.ndarray]]:
+    """Every template per card. An `icons.json` entry may list `"files"` besides
+    `"file"`: one card looks different when dimmed (washed-out grey), evolved
+    (purple frame) or as a Hero, and one rigid template cannot cover all three.
     """
     from live.unit_to_card import hand_card_id_for  # noqa: PLC0415
 
@@ -148,16 +160,18 @@ def load_pool(directory: Path | str = DEFAULT_POOL) -> dict[str, np.ndarray]:
             continue
         by_sim_id.setdefault(hand_card_id_for(name), name)
 
-    pool: dict[str, np.ndarray] = {}
+    pool: dict[str, list[np.ndarray]] = {}
     for sim_id, meta in index.items():
-        image = cv2.imread(str(directory / meta["file"]), cv2.IMREAD_COLOR)
-        if image is None:
-            raise DeckPoolMissing(f"could not read {directory / meta['file']}")
         name = by_sim_id.get(int(sim_id))
         if name is None:
             raise DeckPoolMissing(
                 f"pool holds simulator id {sim_id} with no CRBAB card")
-        pool[name] = image
+        pool[name] = []
+        for file in [meta["file"], *meta.get("files", [])]:
+            image = cv2.imread(str(directory / file), cv2.IMREAD_COLOR)
+            if image is None:
+                raise DeckPoolMissing(f"could not read {directory / file}")
+            pool[name].append(image)
     return pool
 
 
@@ -179,7 +193,7 @@ class DeckHandDetector:
         self.assign = assign
         self.min_score = min_score
 
-        pool = load_pool(pool_dir)
+        pool = load_pool_variants(pool_dir)
         missing = [c.name for c in self.deck if c.name not in pool]
         if missing:
             raise DeckPoolMissing(
@@ -191,13 +205,19 @@ class DeckHandDetector:
 
         self._names = [c.name for c in self.deck]
         self._cards = {c.name: c for c in self.deck}
-        # (n_cards, 48*40), unit-normalised so a dot product is the correlation
-        # and the match is one matmul.
-        stack = []
+        # (n_templates, 48*40), unit-normalised so a dot product is the
+        # correlation and the match is one matmul; a card scores its best variant.
+        stack, self._starts = [], []
         for name in self._names:
-            vec = normalise_icon(pool[name]).ravel()
-            stack.append(vec / (np.linalg.norm(vec) + 1e-6))
+            self._starts.append(len(stack))
+            for image in pool[name]:
+                vec = normalise_icon(image).ravel()
+                stack.append(vec / (np.linalg.norm(vec) + 1e-6))
         self._templates = np.asarray(stack, dtype=np.float32)
+
+    def _scores(self, vec: np.ndarray) -> np.ndarray:
+        """Per-card correlation: the max over that card's template variants."""
+        return np.maximum.reduceat(self._templates @ vec, self._starts)
 
     def _vec(self, crop_bgr: np.ndarray) -> np.ndarray:
         vec = normalise_icon(crop_bgr).ravel()
@@ -208,7 +228,7 @@ class DeckHandDetector:
         crop grown up by -LIFT_SEARCH[0] rows and down by LIFT_SEARCH[1];
         `base` is where the unshifted slot begins inside it.
         """
-        direct = self._templates @ self._vec(tall[base:base + height])
+        direct = self._scores(self._vec(tall[base:base + height]))
         if float(direct.max()) >= SEARCH_TRIGGER:
             return direct, 0
 
@@ -219,7 +239,7 @@ class DeckHandDetector:
             top = base + dy
             if top < 0 or top + height > tall.shape[0]:
                 continue
-            scores = self._templates @ self._vec(tall[top:top + height])
+            scores = self._scores(self._vec(tall[top:top + height]))
             if float(scores.max()) > float(best.max()):
                 best, best_dy = scores, dy
         return best, best_dy
@@ -262,7 +282,7 @@ class DeckHandDetector:
         colour = float(np.mean(np.std(crop_bgr.astype(np.float32), axis=2)))
         if gate_presence and not (badge or colour < GREY_STD_THRESHOLD):
             return SlotRead(Cards.BLANK, 0.0, 0.0, badge)
-        scores = self._templates @ self._vec(crop_bgr)
+        scores = self._scores(self._vec(crop_bgr))
         order = np.argsort(scores)[::-1]
         best, second = float(scores[order[0]]), float(scores[order[1]])
         if best < self.min_score:
@@ -283,6 +303,7 @@ class DeckHandDetector:
             reads = self._hungarian(windows)
 
         ready = self._detect_if_ready(windows[1:])
+        self.last_reads = reads   # scores for HeldHand
         return [r.card for r in reads], ready
 
     def _hungarian(self, windows) -> list[SlotRead]:
@@ -320,3 +341,62 @@ class DeckHandDetector:
         """
         return [i for i, w in enumerate(hand_windows)
                 if w.colour > GREY_STD_THRESHOLD]
+
+
+#: HeldHand: a slot read at or above this correlation counts as a sure read.
+HOLD_SCORE = 0.6
+#: Sure reads of a new card in a row before it replaces the held one.
+HOLD_CONFIRMS = 2
+#: Unsure reads in a row after which the held card is dropped to `blank`.
+# shortcut: a fixed ~1 s at 0.35 s ticks; a card the pool can't read (off-deck)
+# still goes blank after this, upgrade if a slot legitimately sits unreadable longer.
+HOLD_MAX_UNSURE = 3
+
+
+class HeldHand:
+    """Per-slot hysteresis over DeckHandDetector at 0.35 s ticks (live_231228:
+    21% of decisions hit a slot read `blank`). A slot keeps its held card through
+    unsure reads (below HOLD_SCORE or blank) for up to HOLD_MAX_UNSURE frames,
+    and switches card only after HOLD_CONFIRMS sure reads in a row. The preview
+    slot (index 0) passes through. `forget(slot)` drops a hand slot we just
+    played from, so the played card is never held."""
+
+    def __init__(self, detector):
+        self.detector = detector
+        self.held = [Cards.BLANK] * 4
+        self._cand = [None] * 4
+        self._count = [0] * 4
+        self._unsure = [0] * 4
+
+    def __getattr__(self, name):
+        return getattr(self.detector, name)
+
+    def forget(self, slot):
+        if 0 <= slot < 4:
+            self.held[slot], self._cand[slot], self._count[slot] = Cards.BLANK, None, 0
+
+    def push(self, slot, read):
+        """One SlotRead for hand slot 0-3 -> the card to report."""
+        sure = read.card.name != "blank" and read.score >= HOLD_SCORE
+        if not sure:
+            self._cand[slot], self._count[slot] = None, 0
+            self._unsure[slot] += 1
+            if self._unsure[slot] > HOLD_MAX_UNSURE:
+                self.held[slot] = Cards.BLANK
+            return self.held[slot]
+        self._unsure[slot] = 0
+        if read.card.name == self.held[slot].name:
+            self._cand[slot], self._count[slot] = None, 0
+            return self.held[slot]
+        if self._cand[slot] is not None and self._cand[slot].name == read.card.name:
+            self._count[slot] += 1
+        else:
+            self._cand[slot], self._count[slot] = read.card, 1
+        if self._count[slot] >= HOLD_CONFIRMS:
+            self.held[slot], self._cand[slot], self._count[slot] = read.card, None, 0
+        return self.held[slot]
+
+    def run(self, image):
+        cards, ready = self.detector.run(image)
+        reads = self.detector.last_reads
+        return [cards[0]] + [self.push(i, r) for i, r in enumerate(reads[1:5])], ready

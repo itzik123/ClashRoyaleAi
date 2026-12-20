@@ -33,7 +33,9 @@ import numpy as np
 KING_BAR_X0 = 164
 KING_BAR_X1 = 218
 ALLY_KING_BAR_Y = 491
-ENEMY_KING_BAR_Y = 21
+# 2026-12-13: 21 read the gold border below the bar on MuMu 720x1280 Training
+# Camp (1 of 1,947 ticks); the bar interior is rows 14-19 (argmax_1434_g2).
+ENEMY_KING_BAR_Y = 14
 KING_BAR_HEIGHT = 6
 
 # A column counts as filled/track if this fraction of its rows match.
@@ -82,7 +84,9 @@ def _is_track(rgb: np.ndarray) -> np.ndarray:
     both sides.
     """
     r, g, b = rgb[..., 0].astype(np.int16), rgb[..., 1].astype(np.int16), rgb[..., 2].astype(np.int16)
-    return (r > 40) & (r < 145) & (g < r) & (b < g) & (r - b > 15) & (r - b < 75)
+    # Late-match frames draw it redder (~154,87,77 / 122,52,36: argmax_1434_g2
+    # t 225-235), which the old r < 145, r - b < 75 read as "no bar" = full.
+    return (r > 40) & (r < 175) & (g < r) & (b < g) & (r - b > 15) & (r - b < 100)
 
 
 def read_king_hp(image, ally: bool) -> KingHp:

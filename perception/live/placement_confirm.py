@@ -80,8 +80,13 @@ class Issued:
     baseline_count: int
     hand_at_issue: tuple[int, ...]
 
+    raw_elixir_at_issue: float | None = None
+
     best_delta: int = 0
     hand_changed: bool = False
+    elixir_dropped: bool = False
+    confirmed_after_s: float | None = None
+    reported: bool = False
     observations: int = 0
     closed: bool = False
     ledger_confirmed: bool | None = None
@@ -89,6 +94,13 @@ class Issued:
     @property
     def is_spell(self) -> bool:
         return not self.expect
+
+    @property
+    def confirmed(self) -> bool:
+        """Played, for the loop's bookkeeping: the tapped slot's card changed or
+        the bar dropped by a whole elixir after the tap. A unit sighting alone is
+        not enough (it may be the opponent's mirror or an earlier body)."""
+        return self.hand_changed or self.elixir_dropped
 
     @property
     def unit_confirmed(self) -> bool:
@@ -110,6 +122,9 @@ class Issued:
             "unit_delta": self.best_delta,
             "unit_confirmed": self.unit_confirmed,
             "hand_changed": self.hand_changed,
+            "elixir_dropped": self.elixir_dropped,
+            "confirmed": self.confirmed,
+            "confirmed_after_s": self.confirmed_after_s,
             "ledger_confirmed": self.ledger_confirmed,
             "observations": self.observations,
             "hand_at_issue": list(self.hand_at_issue),
@@ -127,7 +142,7 @@ class PlacementConfirmer:
 
     def issue(self, gs, *, slot: int, card_name: str, card_sim_id: int,
               tile: tuple[int, int], tap: tuple[int, int], now: float,
-              owed: float = 0.0) -> Issued:
+              owed: float = 0.0, raw_elixir: float | None = None) -> Issued:
         expect = expected_unit_names(card_name)
         rec = Issued(
             seq=self._seq, t_issue=now, slot=slot, card_name=card_name,
@@ -137,13 +152,14 @@ class PlacementConfirmer:
             expect=expect,
             baseline_count=self._count(gs, expect),
             hand_at_issue=self._hand_ids(gs),
+            raw_elixir_at_issue=raw_elixir,
         )
         self._seq += 1
         self.issued.append(rec)
         self._open.append(rec)
         return rec
 
-    def observe(self, gs, now: float) -> None:
+    def observe(self, gs, now: float, raw_elixir: float | None = None) -> list[Issued]:
         """Fold one perceived board into every still-open placement.
 
         Evidence is allocated, not shared. Two placements of the same card can
@@ -153,10 +169,13 @@ class PlacementConfirmer:
         out in issue order, one body per record.
         """
         claimed: Counter = Counter()
-        still_open = []
+        still_open, resolved = [], []
         for rec in self._open:
             if now - rec.t_issue > self.window_s:
                 rec.closed = True
+                if not rec.reported:          # the window ran out unconfirmed
+                    rec.reported = True
+                    resolved.append(rec)
                 continue
             rec.observations += 1
             if rec.expect:
@@ -171,8 +190,27 @@ class PlacementConfirmer:
                     and rec.hand_at_issue[rec.slot] != UNKNOWN_CARD_SIM_ID
                     and hand[rec.slot] != rec.hand_at_issue[rec.slot]):
                 rec.hand_changed = True
+            # The RAW bar (not the loop's debited estimate); a regen of ~0.36 a
+            # second cannot hide a whole-elixir drop within the window.
+            if (raw_elixir is not None and rec.raw_elixir_at_issue is not None
+                    and raw_elixir <= rec.raw_elixir_at_issue - 1.0):
+                rec.elixir_dropped = True
+            if rec.confirmed and not rec.reported:
+                # Reported once, but kept open: the unit oracle keeps counting
+                # for the cross-tab until the window closes.
+                rec.confirmed_after_s = round(now - rec.t_issue, 2)
+                rec.reported = True
+                resolved.append(rec)
             still_open.append(rec)
         self._open = still_open
+        return resolved
+
+    def awaiting(self, now: float, max_age_s: float) -> Issued | None:
+        """The newest tap still waiting for its verdict and younger than
+        max_age_s: the loop holds the next tap until it lands or times out,
+        so one card is not tapped twice while the first is still in flight."""
+        live = [r for r in self._open if not r.reported and now - r.t_issue < max_age_s]
+        return live[-1] if live else None
 
     def close_all(self) -> None:
         for rec in self._open:

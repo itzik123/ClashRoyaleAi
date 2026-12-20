@@ -1,0 +1,78 @@
+{
+ "132": {
+  "file": "card_132_0.png",
+  "files": [
+   "card_132_1.png",
+   "card_132_2.png",
+   "card_132_3.png",
+   "card_132_4.png",
+   "card_132_5.png",
+   "card_132_6.png",
+   "card_132_7.png"
+  ],
+  "name": "goblin_barrel"
+ },
+ "166": {
+  "file": "card_166_0.png",
+  "files": [],
+  "name": "knight"
+ },
+ "145": {
+  "file": "card_145_0.png",
+  "files": [
+   "card_145_1.png",
+   "card_145_2.png",
+   "card_145_3.png",
+   "card_145_4.png",
+   "card_145_5.png",
+   "card_145_6.png"
+  ],
+  "name": "princess"
+ },
+ "112": {
+  "file": "card_112_0.png",
+  "files": [
+   "card_112_1.png",
+   "card_112_2.png",
+   "card_112_3.png",
+   "card_112_4.png",
+   "card_112_5.png"
+  ],
+  "name": "goblin_gang"
+ },
+ "72": {
+  "file": "card_72_0.png",
+  "files": [],
+  "name": "ice_spirit"
+ },
+ "28": {
+  "file": "card_28_0.png",
+  "files": [
+   "card_28_1.png",
+   "card_28_2.png",
+   "card_28_3.png",
+   "card_28_4.png",
+   "card_28_5.png"
+  ],
+  "name": "inferno_tower"
+ },
+ "30": {
+  "file": "card_30_0.png",
+  "files": [
+   "card_30_1.png",
+   "card_30_2.png",
+   "card_30_3.png",
+   "card_30_4.png",
+   "card_30_5.png"
+  ],
+  "name": "rocket"
+ },
+ "33": {
+  "file": "card_33_0.png",
+  "files": [
+   "card_33_1.png",
+   "card_33_2.png"
+  ],
+  "name": "the_log"
+ }
+}

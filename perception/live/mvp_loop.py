@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import argparse
 import functools
+import json
+import os
 import sys
 import time
 from dataclasses import replace
@@ -124,7 +126,34 @@ DECK = _deck_from_training()
 # the capture stack; imported above.
 
 # Below this the loop is acting on a board that has already changed.
-DECISION_HZ = 1.0
+# Stage 11 (2026-12-10): 0.35 s ticks, ~3x faster reaction. Deciding takes
+# ~0.1 s. NeuralPolicy still advances its LSTM once per LSTM_STEP_S, as trained.
+# 2026-12-12 tick A/B: 1.0 s held 4.98 elixir, 0.35 s 3.77; event wake-ups at 0.30 s
+# (wake_1224) fired ~72x a game and held 3.88, 0-3. Default: 1.0 s, as trained.
+DECISION_HZ = 1 / float(os.environ.get("CLASH_TICK_S", 1.0))
+LSTM_STEP_S = 0.95         # one committed LSTM step per ~1 s of wall time
+# Early wake: a new enemy at or below this row (our half + bridge), or any enemy at or
+# below the danger row (near our towers). Engine rows, ours at 0.
+WAKE_NEW_ROW, WAKE_DANGER_ROW = 17, 12
+WAKE = os.environ.get("CLASH_WAKE") == "1"
+# Card and placement are argmax by default (argmax_1434: 3W 1L 3D vs sampled 2W 1L 2D);
+# CLASH_EVAL_CARD_ARGMAX=0 / CLASH_EVAL_PLACE_ARGMAX=0 bring back sampling.
+EVAL_CARD_TEMP = float(os.environ.get("CLASH_EVAL_CARD_TEMP", 1.0))
+EVAL_CARD_ARGMAX = os.environ.get("CLASH_EVAL_CARD_ARGMAX", "1") != "0"
+EVAL_PLACE_ARGMAX = os.environ.get("CLASH_EVAL_PLACE_ARGMAX", "1") != "0"
+# Over-defence brake (2026-12-11, campU_1630 held 2.16 elixir): a play that leaves less
+# than BRAKE_ELIXIR, with no big enemy and nothing at the tower (row <= 9), locks further
+# plays for BRAKE_S so the tower and that unit can clean up.
+# 2026-12-12 clean baseline: off by default (BRAKE_S 0); CLASH_BRAKE_S=2 brings it back.
+BRAKE_ELIXIR, BRAKE_S = 4.0, float(os.environ.get("CLASH_BRAKE_S", 0.0))
+IMPACT_CARDS = frozenset({"goblin_barrel", "rocket"})   # their landing wreck reads as a unit
+END_SCREENS = frozenset({"end_of_game", "bypass_end_of_game", "lobby"})
+END_SCREEN_BOARDS = round(5 * DECISION_HZ)   # about 5 s
+
+# No new tap while the previous one is unconfirmed and younger than this: a tap
+# lands ~0.9 s after issue and is seen ~0.7 s later, so a second tap inside
+# that window hits a card that has not left the slot yet (or its successor).
+AWAIT_CONFIRM_S = 1.5
 
 # Imported from action_gate so the threshold that reports staleness and the one
 # that refuses to act on it cannot drift apart.
@@ -321,6 +350,9 @@ class NeuralPolicy:
         self.episodes = int(blob.get("episodes_completed", -1))
         self._hx = None
         self._cx = None
+        self._last_commit = None    # wall time of the last committed LSTM step
+        self._u = None              # this second's uniform for the card draw
+        self._brake_until = 0.0     # wall time the over-defence brake lifts
         self._was_in_game = False
         # Which placement cells the actuator can reach (see
         # actuator.engine_row_is_tappable). A constant of the screen mapping,
@@ -398,6 +430,34 @@ class NeuralPolicy:
     def reset_hidden(self) -> None:
         self._hx = self.torch.zeros(1, 256)
         self._cx = self.torch.zeros(1, 256)
+        self._last_commit = None
+        self._near_n = 0
+
+    def decide(self, gs, ready, now: float) -> Decision:
+        """The screen is read every tick (~0.3 s) but the net, trained at 1 step/s, is
+        asked once per LSTM_STEP_S: the in-between look-ahead plays drained elixir
+        (0.35 s ticks held 3.77 vs 4.98 at 1.0 s). It is woken early, with a fresh
+        LSTM step and draw, when a new enemy reaches row <= WAKE_NEW_ROW or any enemy
+        is at row <= WAKE_DANGER_ROW; the brake and the confirm wait still apply."""
+        self.last_probs = None                       # set only when the net is asked this tick
+        near, danger = self._enemy_rows(gs) if WAKE else (0, False)
+        if self._last_commit is not None and now - self._last_commit < LSTM_STEP_S:
+            why = None if not WAKE else "danger" if danger else "new enemy" if near > self._near_n else None
+            if why is None:
+                self._near_n = min(self._near_n, near)   # one leaving lets the next count as new
+                return Decision(None, DEFAULT_TILE, "no-op (wait)")
+            print(f"  [wake] {why} ({now - self._last_commit:.2f}s after last decision)")
+        self._u = float(self.torch.rand(()))
+        decision = self._decide_step(gs, ready, now)   # its first call resets the hidden state
+        self._last_commit, self._near_n = now, near
+        return decision
+
+    def _enemy_rows(self, gs):
+        """(enemy cells at row <= WAKE_NEW_ROW, any enemy at row <= WAKE_DANGER_ROW)."""
+        r = self.net._tactical_rules()
+        enemy = r._state(self.torch.as_tensor(self.encoder.encode(gs)).unsqueeze(0))["enemy"][0]
+        rows = r.rows.to(enemy.device)
+        return int((enemy & (rows <= WAKE_NEW_ROW)).sum()), bool((enemy & (rows <= WAKE_DANGER_ROW)).any())
 
     @staticmethod
     def _card_id_for_slot(gs, slot: int):
@@ -412,7 +472,7 @@ class NeuralPolicy:
             return int(card_id) if card_id is not None and card_id >= 0 else None
         return None
 
-    def decide(self, gs, ready, now: float) -> Decision:
+    def _decide_step(self, gs, ready, now: float) -> Decision:
         torch = self.torch
         if self._hx is None:
             self.reset_hidden()
@@ -438,14 +498,38 @@ class NeuralPolicy:
                 allow = torch.tensor([self._gate.mask(o, costs, opp)],
                                      dtype=torch.bool)
                 card_mask = card_mask & allow
+            # Slots blank on screen (a card sliding in after our play) are masked
+            # before sampling, so the draw goes to a card that is there; the
+            # wait column is never masked, so the row keeps a choice.
+            for i in getattr(self, "blank_slots", ()):
+                if i < self.net.hand_size:
+                    card_mask[0, i] = False
+            calm = self._brake_applies(obs)
+            self.brake_pending = False
+            braked = calm and now < self._brake_until
+            if braked:
+                card_mask[0, :self.net.hand_size] = False
             logits, _a1, _a2, _v, (self._hx, self._cx) = self.net.step_lstm_and_card(
                 feats, (self._hx, self._cx), card_mask)
-            card = torch.distributions.Categorical(logits=logits).sample()
+            # Ability heads (deck slots 1 and 2; Hero Knight is deck index 1 ->
+            # head 0). Trained masked by readiness, so this is only meaningful
+            # while the button is really lit; the caller must check that.
+            self.ability_wants = tuple(a is not None and int(a.argmax(-1).item()) == 1
+                                       for a in (_a1, _a2))
+            # Inverse CDF with this second's uniform (see decide).
+            self.last_probs = torch.softmax(logits, -1)[0].tolist()
+            cdf = torch.softmax(logits / EVAL_CARD_TEMP, -1).cumsum(-1)
+            card = torch.searchsorted(cdf, torch.full((cdf.shape[0], 1), self._u)).clamp_(max=cdf.shape[-1] - 1).squeeze(-1)
+            if EVAL_CARD_ARGMAX:
+                card = logits.argmax(-1)
             slot = int(card.item())
             if slot >= self.net.hand_size:
                 # The last column is the always-legal no-op; "hold elixir" is a
                 # real decision.
-                return Decision(None, DEFAULT_TILE, "no-op")
+                return Decision(None, DEFAULT_TILE, "no-op (brake)" if braked else "no-op")
+            left = float(self.net.elixir_from_obs(obs)[0] - self.net.hand_costs_from_obs(obs)[0, slot])
+            # Armed by played() once the tap is really sent; a vetoed pick must not lock.
+            self.brake_pending = BRAKE_S > 0 and calm and left < BRAKE_ELIXIR
             # --- tactical override ---
             # The advisor already received the intersection of the masks below,
             # which exist to filter the network's distribution, so this returns
@@ -465,35 +549,55 @@ class NeuralPolicy:
                                     f"advisor slot {slot} card {card_id} "
                                     f"-> ({int(ax)},{int(ay)})")
 
-            placement = self.net.placement_given_card(
-                self._hx, embeds, card, obs, smap)
-            placement = placement.masked_fill(
-                ~self.net.placement_mask(obs, card), float("-inf"))
-            # Second mask, live-only: the net's placement_mask follows the
-            # engine's bounds, which include rows this screen mapping cannot
-            # reach (engine row 0 taps below the arena and the game drops it).
-            # It belongs to the actuator, not the game; narrowing the training
-            # action space would change what the policy learns.
-            placement = placement.masked_fill(
-                ~self._tappable_cells.to(placement.device), float("-inf"))
-            # Third mask: the engine's isValidPlacement for this card, keyed on
-            # card id because slot contents cycle. An unrecognised id falls
-            # through unmasked: perception being unsure is no reason to refuse
-            # a placement the game may accept.
-            legal = self._legal_by_card.get(self._card_id_for_slot(gs, slot))
-            if legal is not None:
-                placement = placement.masked_fill(
-                    ~legal.to(placement.device), float("-inf"))
+            placement = self.masked_placement(gs, obs, slot, card, embeds, smap)
             if not torch.isfinite(placement).any():
                 # Every cell masked: wait. Sampling an all -inf row would
                 # return cell 0 and tap somewhere arbitrary.
                 return Decision(None, DEFAULT_TILE, "no-op (no legal cell)")
-            cell = torch.distributions.Categorical(logits=placement).sample()
+            cell = (placement.argmax(-1) if EVAL_PLACE_ARGMAX
+                    else torch.distributions.Categorical(logits=placement).sample())
             x, y = self.net.cell_to_xy(cell)
         # cell_to_xy returns engine coordinates, which engine_tile_centre
         # expects.
         return Decision(slot, (int(x.item()), int(y.item())),
                         f"net slot {slot} -> ({int(x.item())},{int(y.item())})")
+
+    def played(self, now: float) -> None:
+        """The loop sent this policy's pick: start the brake if that pick asked for it."""
+        if getattr(self, "brake_pending", False):
+            self._brake_until = now + BRAKE_S
+            print(f"  [brake] {BRAKE_S:.1f}s lock")
+        self.brake_pending = False
+
+    def _brake_applies(self, obs) -> bool:
+        """No big enemy (rows <= 26) and none at the tower (rows <= 9)."""
+        s = self.net._tactical_rules()._state(obs)
+        return not bool(s["big"][0] or s["urgent"][0])
+
+    def masked_placement(self, gs, obs, slot, card, embeds, smap):
+        """Placement logits for `card` (slot `slot`) after the three masks:
+        the net's own, actuator reachability and engine legality. Reads the
+        current hidden state, so call it after step_lstm_and_card."""
+        placement = self.net.placement_given_card(
+            self._hx, embeds, card, obs, smap)
+        placement = placement.masked_fill(
+            ~self.net.placement_mask(obs, card), float("-inf"))
+        # Second mask, live-only: the net's placement_mask follows the
+        # engine's bounds, which include rows this screen mapping cannot
+        # reach (engine row 0 taps below the arena and the game drops it).
+        # It belongs to the actuator, not the game; narrowing the training
+        # action space would change what the policy learns.
+        placement = placement.masked_fill(
+            ~self._tappable_cells.to(placement.device), float("-inf"))
+        # Third mask: the engine's isValidPlacement for this card, keyed on
+        # card id because slot contents cycle. An unrecognised id falls
+        # through unmasked: perception being unsure is no reason to refuse
+        # a placement the game may accept.
+        legal = self._legal_by_card.get(self._card_id_for_slot(gs, slot))
+        if legal is not None:
+            placement = placement.masked_fill(
+                ~legal.to(placement.device), float("-inf"))
+        return placement
 
     def on_screen_change(self, in_game: bool) -> None:
         """Reset the recurrent state when a match starts, never mid-match."""
@@ -517,9 +621,12 @@ def _sim_id_to_detector_name(sim_id: int) -> str | None:
     import clash_royale_env as _E  # noqa: PLC0415
 
     try:
-        engine_name = _E.get_card_info(int(sim_id))["name"]
+        info = _E.get_card_info(int(sim_id))
     except Exception:
         return None
+    engine_name = info["name"]
+    if info["is_hero"] and engine_name.startswith("Hero "):
+        engine_name = engine_name[5:]  # the detector sees a Hero as its base unit
     slug = engine_name.lower().replace(" ", "_").replace(".", "").replace("-", "_")
     if slug not in _detector_card_names():
         raise RuntimeError(
@@ -544,7 +651,13 @@ def main() -> int:
     ap.add_argument("--seconds", type=float, default=60.0)
     ap.add_argument("--act", action="store_true",
                     help="actually tap. Without it the loop only watches.")
+    ap.add_argument("--ability-tap", metavar="X,Y", default=None,
+                    help="UNTESTED (2026-12-20): tap this Android pixel when the net's "
+                         "first ability head says activate. Uncalibrated and blind to "
+                         "the button's readiness; off unless given.")
     ap.add_argument("--window", default="BlueStacks App Player")
+    ap.add_argument("--adb", metavar="SERIAL", default=None,
+                    help="capture over adb (macOS / no WindowSource), e.g. 127.0.0.1:26625")
     ap.add_argument("--serial", action="store_true",
                     help="run perception inline instead of on its own thread. "
                          "The original design, kept for comparison: it pins "
@@ -555,10 +668,12 @@ def main() -> int:
                          "Idempotency still holds -- this only relaxes the age "
                          "check, which is the one that stops the agent playing "
                          "into a board the match has already moved past.")
-    ap.add_argument("--policy", choices=("scripted", "neural", "teacher"),
+    ap.add_argument("--policy", choices=("scripted", "neural", "teacher", "hybrid"),
                     default="scripted",
                     help="scripted exercises the joints; neural is the agent; "
-                         "teacher searches a mirror of the perceived board")
+                         "teacher searches a mirror of the perceived board; "
+                         "hybrid: the net proposes, a 6 s mirror rollout "
+                         "checks (docs/ppo_handoff_and_live_search.md Part 2)")
     ap.add_argument("--tower-bar-only", action="store_true",
                     help="read Princess Tower HP from CRBAB's bar alone, not "
                          "the printed numeral: the A/B control arm")
@@ -581,6 +696,10 @@ def main() -> int:
     ap.add_argument("--confirm-log", type=Path, default=None,
                     help="write one JSON line per issued placement, with both "
                          "oracles' verdicts and the pixel actually tapped")
+    ap.add_argument("--step-log", type=Path, default=None,
+                    help="write one JSON line per decision (elixir, hand, towers, "
+                         "units, decision, capture-to-decision ms) and save every "
+                         "3rd in-match frame as JPEG beside it, for post-match review")
     ap.add_argument("--ensure-match", action="store_true",
                     help="navigate into a Training Camp match before starting. "
                          "The run still ends on --seconds, NOT when the match "
@@ -602,9 +721,8 @@ def main() -> int:
                          "covering this deck and fails if absent; 'auto' "
                          "falls back to crbab with a warning; 'crbab' forces "
                          "the incumbent")
-    ap.add_argument("--hand-pool", type=Path,
-                    default=Path(__file__).resolve().parent.parent
-                    / "config" / "templates" / "deck_pool_hog26")
+    from live.deck_hand import DEFAULT_POOL  # noqa: PLC0415
+    ap.add_argument("--hand-pool", type=Path, default=DEFAULT_POOL)
     args = ap.parse_args()
 
     if args.frames and args.act:
@@ -628,6 +746,10 @@ def main() -> int:
             from capture.frames import RecordingSource  # noqa: PLC0415
             source = RecordingSource(args.frames)
             print(f"replaying {source.frame_count} frames from {args.frames}")
+    elif args.adb:
+        from capture.adb import AdbSource  # noqa: PLC0415
+        source = AdbSource(args.adb)
+        print(f"capturing over adb from {args.adb}, {source.size[0]}x{source.size[1]}")
     else:
         source = WindowSource(args.window)
     detector = Detector(DECK)
@@ -642,10 +764,12 @@ def main() -> int:
     # 8-card FIFO rules out. A pool built for another deck cannot be used (it
     # would map every unseen card onto its nearest eight), so that case falls
     # back to the stock reader, loudly.
+    deck_reader = False
     if args.hand != "crbab":
         try:
-            from live.deck_hand import DeckHandDetector  # noqa: PLC0415
-            detector.card_detector = DeckHandDetector(list(DECK), args.hand_pool)
+            from live.deck_hand import DeckHandDetector, HeldHand  # noqa: PLC0415
+            detector.card_detector = HeldHand(DeckHandDetector(list(DECK), args.hand_pool))
+            deck_reader = True
             print(f"hand classifier: deck_pool ({args.hand_pool})")
         except Exception as exc:  # noqa: BLE001
             if args.hand == "deck_pool":
@@ -673,17 +797,30 @@ def main() -> int:
     actuator = AdbActuator(dry_run=not args.act)
     if args.act:
         print(f"actuator backend: {actuator.backend}")
-    if args.policy == "neural":
+    if args.policy in ("neural", "hybrid"):
         # Copied first: a live training run rewrites this file, and reading it
         # mid-write loads a truncated checkpoint.
         import shutil, tempfile  # noqa: PLC0415
         frozen = Path(tempfile.gettempdir()) / "mvp_policy_snapshot.pth"
         shutil.copy2(args.checkpoint, frozen)
-        policy = NeuralPolicy(frozen, tactical=not args.no_tactical,
+        import clash_royale_env  # noqa: PLC0415
+        # A Champion/Hero deck's checkpoint carries ability heads; a net built
+        # without them refuses it (live_run4.log, 2026-12-06).
+        slots = sum(1 for c in _training_deck_ids()
+                    if clash_royale_env.get_card_info(c)["is_champion"]
+                    or clash_royale_env.get_card_info(c)["is_hero"])
+        hybrid = args.policy == "hybrid"
+        policy = NeuralPolicy(frozen, deck_ability_slots=slots,
+                              tactical=not (args.no_tactical or hybrid),
                               reserve=args.reserve)
         print(f"policy: TRAINED NET from {args.checkpoint.name} "
               f"(episode {policy.episodes})"
-              f"{'' if args.no_tactical else ' + tactical officer'}")
+              f"{'' if args.no_tactical or hybrid else ' + tactical officer'}")
+        if hybrid:
+            from live.hybrid_policy import HybridPolicy  # noqa: PLC0415
+            policy = HybridPolicy(policy, _training_deck_ids())
+            print(f"policy: HYBRID -- net proposes, {policy.rollout_s} s mirror "
+                  f"rollout checks, budget {policy.budget_ms:.0f} ms")
     elif args.policy == "teacher":
         from live.teacher_policy import TeacherPolicy  # noqa: PLC0415
         from live.unit_to_card import hand_card_id_for  # noqa: PLC0415
@@ -710,8 +847,12 @@ def main() -> int:
     # changes have no elixir drop behind them; the cycle is a strict 8-slot
     # FIFO, so the play history, which is read well, determines the hand
     # exactly. See hand_tracker.py.
+    # With the deck's own reader (99% per slot on held-out frames, 2026-12-08)
+    # the screen is the truth and the FIFO only bridges frames between reads;
+    # with the stock reader the FIFO stays primary.
     tracker = HandTracker(deck=tuple(_training_deck_ids()),
-                          costs=deck_cost_by_sim_id(DECK))
+                          costs=deck_cost_by_sim_id(DECK), screen_first=deck_reader)
+    print(f"hand: {'screen-first (deck reader)' if deck_reader else 'FIFO-first'}")
     gate = ActionGate(enforce_staleness=not args.ignore_staleness)
     # Independent of the ledger: the ledger says whether the elixir trace
     # reconciled, this says whether a unit appeared. Only both being silent
@@ -752,12 +893,52 @@ def main() -> int:
         # A new match forgets every tower's maximum.
         match.on_change(lambda in_match: tower_hp.reset() if in_match else None)
 
+    # Steadier units (side fix near our own plays, enemy-tower ghosts, class
+    # flicker) and a King that must read low twice before it counts.
+    from live.unit_stabilizer import TowerJumpGuard, UnitStabilizer, towers_alive  # noqa: PLC0415
+    from live.unit_to_card import card_id_for  # noqa: PLC0415
+    # shortcut: Goblin Gang / Barrel bodies listed by hand; derive from the
+    # engine's spawn tables if the deck changes.
+    ally_units = {n for n in map(_sim_id_to_detector_name, _training_deck_ids()) if n}
+    ally_units |= {"goblin", "spear_goblin"}
+    stabilizer = UnitStabilizer(ally_units, card_id_for)
+    from clashroyalebuildabot.detectors.unit_detector import UnitDetector  # noqa: PLC0415
+    from live.unit_stabilizer import BIRTH_CONF  # noqa: PLC0415
+    print(f"units: detector cut {UnitDetector.MIN_CONF:g} (tracks born >= {BIRTH_CONF:g}), "
+          f"coast {stabilizer.coast_s:g} s")
+    king_guard = TowerJumpGuard()
+    from live.opponent_tracker import GANG_CARD, OpponentTracker  # noqa: PLC0415
+    from live.unit_to_card import hand_card_id_for  # noqa: PLC0415
+
+    def opp_cost(name):
+        import clash_royale_env as engine  # noqa: PLC0415
+        try:
+            cid = hand_card_id_for(name) if name == GANG_CARD else card_id_for(name)
+            return float(engine.get_card_info(cid)["cost"])
+        except Exception:                                   # noqa: BLE001
+            return None
+    opponent = OpponentTracker(opp_cost)
+    # Log / Rocket on a confirmed nearly-dead enemy Princess Tower, over any policy.
+    from live.finisher import Finisher  # noqa: PLC0415
+    finisher = Finisher()
+    match.on_change(lambda in_match: (stabilizer.reset(), king_guard.reset(), opponent.reset(),
+                                      finisher.reset())
+                    if in_match else None)
+
+    step_log = open(args.step_log, "a", encoding="utf-8") if args.step_log else None
+    frame_dir = args.step_log.with_suffix("") if args.step_log else None
+    kept_frames: dict = {}
+
     def perceive(frame):
         """capture-frame -> (State, GameState). Runs on the thread that owns
         perception: the worker when pipelined, the loop when --serial.
         """
         t = time.perf_counter()
         native = Image.fromarray(frame.image[:, :, ::-1])       # BGR -> RGB
+        if step_log is not None:
+            kept_frames[frame.index] = native
+            for k in [k for k in kept_frames if k < frame.index - 5]:
+                del kept_frames[k]
         small = native.resize((SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT), Image.LANCZOS)
         t = stages.time("1 decode+resize", t)
         state = detector.run(small)
@@ -776,6 +957,12 @@ def main() -> int:
             state, np.array(native), np.array(small),
             frame_index=frame.index, wall_time_ms=frame.wall_time_ms,
             my_elixir_spent=ledger.spent, tower_hp=tower_hp)
+        if in_match:
+            gs = replace(gs, units=stabilizer.apply(gs.units, frame.wall_time_ms / 1000.0,
+                                                      towers_alive(gs)))
+            gs = king_guard.apply(gs)
+            gs = replace(gs, opp_elixir_estimate=opponent.update(
+                gs.units, frame.wall_time_ms / 1000.0, gs.phase))
 
         # The hand is replaced by the tracker's, not merged. The screen reading
         # still feeds the tracker as seed, tie-breaker between equal-cost cards
@@ -801,6 +988,9 @@ def main() -> int:
         return state, gs
 
     replay = iter(source.sample_every(DECISION_HZ)) if args.frames else None
+    if step_log is not None:
+        frame_dir.mkdir(parents=True, exist_ok=True)
+        print(f"step log: {args.step_log} (frames in {frame_dir})")
     pipelined = replay is None and not args.serial
     worker = None
     if pipelined:
@@ -816,12 +1006,14 @@ def main() -> int:
     print("  t     screen     units  elix  spent  age   hand"
           "                     decision               ms")
 
+    placement_events: list = []          # confirm/unconfirm verdicts since the last step-log row
     t0 = time.perf_counter()
     next_due = t0
     last_observed = None
     n = slow = stale = 0
     ages = []
     waits: list[float] = []
+    played_match, end_boards = False, 0
     try:
         while time.perf_counter() - t0 < args.seconds:
             now = time.perf_counter()
@@ -885,19 +1077,61 @@ def main() -> int:
             # is slower than 1 Hz, and counting it twice would inflate
             # `observations`.
             if board_index != last_observed:
-                confirmer.observe(gs, time.perf_counter())
+                for rec in confirmer.observe(gs, time.perf_counter(),
+                                             raw_elixir=state.numbers.elixir.number):
+                    how = ("slot changed" if rec.hand_changed else "elixir dropped")
+                    print(f"  [{'confirmed' if rec.confirmed else 'unconfirmed'}] "
+                          f"{rec.card_name} slot {rec.slot} -> {rec.tile}"
+                          + (f" ({how}, {rec.confirmed_after_s:.1f}s)" if rec.confirmed else
+                             " (no slot change or elixir drop: not played)"))
+                    placement_events.append({"seq": rec.seq, "card": rec.card_name,
+                                             "confirmed": rec.confirmed})
+                    # Only a confirmed tap is a play: an unconfirmed one must not
+                    # keep holding the policy's cooldown and elixir debit.
+                    if not rec.confirmed and hasattr(policy, "on_placement_failed"):
+                        policy.on_placement_failed(rec.slot)
                 last_observed = board_index
 
             # The debounced gate, not `state.screen.name`: this value starts
             # the policy's recurrent state and releases taps.
             in_game = match.in_match
+            # One match per run: an end screen (OK) or the lobby, held after a
+            # match, means it is over, so exit and let the caller resume
+            # training. live_195132 went straight to the lobby; live_200620 sat
+            # on the end screen until stopped by hand. Counted since the last
+            # in-game board, with `unknown` frames in between not resetting it.
+            played_match = played_match or in_game
+            if in_game:
+                end_boards = 0
+            elif state.screen.name in END_SCREENS:
+                end_boards += 1
+            if replay is None and played_match and end_boards >= END_SCREEN_BOARDS:
+                print(f"  {state.screen.name} after the match: stopping")
+                break
             if hasattr(policy, "on_screen_change"):
                 policy.on_screen_change(in_game)
-            # The policy steps every tick regardless of the gate: it was
-            # trained stepping once per second, and skipping steps would change
-            # the LSTM's cadence. Only the tap is gated.
+            # The policy is asked every tick regardless of the gate; NeuralPolicy
+            # commits an LSTM step only once per ~1 s (LSTM_STEP_S), as trained.
+            # Only the tap is gated.
+            policy.blank_slots = [i for i, c in enumerate(state.cards[1:5]) if c.name == "blank"]
             decision = (policy.decide(gs, state.ready, policy_now) if in_game
                         else Decision(None, DEFAULT_TILE, "not in game"))
+            policy_pick = decision
+            if in_game:
+                decision = finisher.decide(gs, state.ready, policy_now) or decision
+            # live_191941: all 4 unconfirmed taps went to a slot still blank on
+            # screen (the next card sliding in), so the card select hit nothing.
+            if (decision.slot is not None and decision.slot + 1 < len(state.cards)
+                    and state.cards[decision.slot + 1].name == "blank"):
+                decision = Decision(None, decision.tile, f"[slot blank] {decision.why}")
+            if (args.ability_tap and in_game and decision.slot is None
+                    and any(getattr(policy, "ability_wants", ()))):
+                from live.actuator import Tap as _Tap  # noqa: PLC0415
+                actuator.tap_ability(_Tap(*map(int, args.ability_tap.split(","))))
+            if decision.slot is not None and confirmer.awaiting(
+                    time.perf_counter(), AWAIT_CONFIRM_S) is not None:
+                decision = Decision(None, decision.tile,
+                                    f"[awaiting confirm] {decision.why}")
             if decision.slot is not None:
                 verdict = gate.check(board_index, age_ms)
                 if verdict:
@@ -915,6 +1149,10 @@ def main() -> int:
                     # Recorded once the placement is queued; an adb failure
                     # after that is counted by the actuator.
                     gate.record(board_index)
+                    if decision is policy_pick:
+                        getattr(policy, "played", lambda _n: None)(policy_now)
+                    # The played card leaves the slot: never keep it held.
+                    getattr(detector.card_detector, "forget", lambda _s: None)(decision.slot)
                     # The name comes from the hand the policy read
                     # (`gs.my_hand`), not CRBAB's stock icon read of
                     # `state.cards[1:5]`, which disagrees with the tracked hand
@@ -927,6 +1165,12 @@ def main() -> int:
                     tracked_name = _sim_id_to_detector_name(
                         gs.my_hand[decision.slot]
                         if decision.slot < len(gs.my_hand) else -1)
+                    placed = tracked_name or hand_names[decision.slot]
+                    stabilizer.note_placement(
+                        gs.wall_time_ms / 1000.0, *decision.tile,
+                        {"goblin_gang": "goblin", "goblin_barrel": "goblin"}.get(placed, placed))
+                    if placed in IMPACT_CARDS:
+                        stabilizer.note_impact(gs.wall_time_ms / 1000.0, *decision.tile)
                     rec = confirmer.issue(
                         gs, slot=decision.slot,
                         card_name=tracked_name or hand_names[decision.slot],
@@ -935,7 +1179,8 @@ def main() -> int:
                         tile=tuple(decision.tile),
                         tap=(tile_tap.x, tile_tap.y),
                         now=time.perf_counter(),
-                        owed=ledger.unconfirmed_cost)
+                        owed=ledger.unconfirmed_cost,
+                        raw_elixir=state.numbers.elixir.number)
                     # Ground truth: we know exactly which card and what it
                     # cost, which the bar cannot recover once 3 and 4 quantise
                     # to the same drop. Only a tap actually sent spends elixir:
@@ -962,6 +1207,36 @@ def main() -> int:
             # [1:5], not [:4]: cards[0] is the "Next" preview. See
             # adapter._hand_ids.
             hand = ",".join(c.name[:6] for c in state.cards[1:5])
+            if step_log is not None:
+                img = None
+                kept = kept_frames.get(board_index)
+                if in_game and n % 3 == 0 and kept is not None:
+                    img = f"{board_index:06d}.jpg"
+                    kept.save(frame_dir / img, quality=80)
+                towers = {k: (round(getattr(gs, k).hp_fraction, 4),
+                              getattr(gs, k).hp_measured, getattr(gs, k).destroyed)
+                          for k in ("own_king", "own_princess_left", "own_princess_right",
+                                    "opp_king", "opp_princess_left", "opp_princess_right")}
+                step_log.write(json.dumps({
+                    "t": round(now - t0, 2), "board": board_index, "screen": state.screen.name,
+                    "in_game": in_game, "elixir": round(gs.my_elixir, 2),
+                    "spent": ledger.spent, "hand_tracked": [_sim_id_to_detector_name(c) or c
+                                                            for c in gs.my_hand],
+                    "hand_screen": [c.name for c in state.cards[1:5]],
+                    "towers": towers, "units": len(gs.units),
+                    "units_enemy": sum(u.team == 1 for u in gs.units),
+                    "opp_elixir": (None if gs.opp_elixir_estimate is None
+                                   else round(gs.opp_elixir_estimate, 2)),
+                    "units_detail": [(u.unit_name, u.team, u.tile_x, u.tile_y) for u in gs.units],
+                    "slot": decision.slot, "tile": list(decision.tile), "why": decision.why,
+                    # card probabilities (hand slots + wait) when the net decided this tick
+                    "probs": (None if getattr(policy, "last_probs", None) is None
+                              else [round(p, 3) for p in policy.last_probs]),
+                    "decide_ms": round(ms, 1), "board_age_ms": round(age_ms, 1),
+                    "capture_to_decision_ms": round(age_ms + ms, 1), "frame": img,
+                    "placements": placement_events}) + "\n")
+                step_log.flush()
+            placement_events = []
             print(f"  {now - t0:5.1f} {state.screen.name[:10]:<10} "
                   f"{len(gs.units):>5}  {gs.my_elixir:>4.0f}  {ledger.spent:>5.0f}  "
                   f"{age_ms:>4.0f}  {hand:<30} {decision.why:<22} {ms:>5.0f}")
@@ -1003,7 +1278,7 @@ def main() -> int:
               f"{tower_hp.fallbacks} fell back to the bar; maxima "
               f"{tower_hp.maxima()}")
     if hasattr(policy, "stats") and hasattr(policy.stats, "summary"):
-        print(f"\nteacher: {policy.stats.summary()}")
+        print(f"\n{type(policy).__name__}: {policy.stats.summary()}")
         if getattr(policy, "last_gaps", None) is not None:
             print(f"mirror, last build fabricated: "
                   f"{', '.join(policy.last_gaps.fabricated()) or 'nothing'}")
@@ -1021,6 +1296,8 @@ def main() -> int:
           f"{ledger.spent:.0f} over {ledger.cards} cards, "
           f"residual {ledger.residual:+.0f}, "
           f"{ledger.rejected} issued plays never confirmed")
+    if stabilizer.stats:
+        print("stabilizer: " + ", ".join(f"{k} {v}" for k, v in sorted(stabilizer.stats.items())))
 
     # `ledger.rejected` conflates a refused placement with a reconciliation
     # failure; the cross-tab separates them, and its listed rows are ground

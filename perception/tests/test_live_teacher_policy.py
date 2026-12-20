@@ -145,6 +145,13 @@ def test_the_clock_and_elixir_come_from_perception(builder):
     assert gaps.opp_elixir_assumed == pytest.approx(5.0)
 
 
+def test_the_opponent_trackers_estimate_replaces_the_fixed_guess(builder):
+    from dataclasses import replace  # noqa: PLC0415
+    env, gaps = builder.build(replace(board(elixir=3.0), opp_elixir_estimate=8.25))
+    assert env.get_elixir_for_team(1) == pytest.approx(8.25)
+    assert gaps.opp_elixir_assumed == pytest.approx(8.25)
+
+
 def test_a_swarm_is_one_card_not_one_card_per_body(builder):
     skeletons = [unit(SKELETONS, 9, 20 + i) for i in range(3)]
     _env, gaps = builder.build(board(*skeletons))

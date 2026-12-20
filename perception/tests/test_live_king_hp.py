@@ -119,3 +119,17 @@ def test_filter_report_is_defined_when_empty():
     kept, report = filter_units([])
     assert kept == []
     assert report.dropped_fraction == 0.0
+
+
+@pytest.mark.parametrize("name", ["king_1632.jpg", "king_1632_late_tint.jpg"])
+def test_real_720_frame_reads_the_enemy_king(name):
+    """argmax_1434_g2, enemy King printing 1632 of ~7,750 (0.21). The old row
+    (21) read the gold border, and the late-match frame's redder track read as
+    "no bar" = full: 1 of 1,947 ticks read below 1.0 across 12 games."""
+    from pathlib import Path
+    from PIL import Image
+    from clashroyalebuildabot.constants import SCREENSHOT_HEIGHT, SCREENSHOT_WIDTH
+    im = Image.open(Path(__file__).resolve().parent / "assets" / "live_720" / name).convert("RGB")
+    k = read_king_hp(np.asarray(im.resize((SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT), Image.LANCZOS)), ally=False)
+    assert k.bar_present
+    assert k.fraction == pytest.approx(0.21, abs=0.03)

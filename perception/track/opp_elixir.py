@@ -56,6 +56,9 @@ class OpponentElixirTracker:
     which also disarms the negative-balance alarm. Both facts are surfaced
     via flags() rather than silently absorbed."""
 
+    overflow: list[tuple[int, float]] = field(default_factory=list)
+    """(tick, elixir discarded by the cap) per advance, for backdated plays."""
+
     went_negative: bool = False
     negative_events: list[tuple[int, float]] = field(default_factory=list)
     """(tick, balance_before_clamp) for each proof-of-miss event."""
@@ -71,15 +74,26 @@ class OpponentElixirTracker:
             )
         seconds = ticks_to_seconds(tick - self.last_tick)
         gained = elixir_regenerated(seconds, _PHASE_MULTIPLIER[phase])
+        if self.value + gained > MAX_ELIXIR:
+            self.overflow.append((tick, self.value + gained - MAX_ELIXIR))
         self.value = min(self.value + gained, MAX_ELIXIR)
         self.last_tick = tick
 
-    def on_play(self, cost: float | None, tick: int) -> None:
-        """Debit a play. `cost` None means the card could not be identified."""
+    def on_play(self, cost: float | None, tick: int, since: int | None = None) -> None:
+        """Debit a play. `cost` None means the card could not be identified.
+
+        `since`: the tick the play really happened, when it is booked later (a
+        body confirmed over several frames). Regeneration the cap discarded
+        after it was not discarded in truth, so up to `cost` of it comes back.
+        """
         if cost is None:
             self.unknown_cost_plays += 1
             return
 
+        if since is not None:
+            lost = sum(a for t, a in self.overflow if t > since)
+            self.value += min(cost, lost)
+        self.overflow = [o for o in self.overflow if tick - o[0] < 600]   # > any confirm lag
         self.value -= cost
         self.spent += cost
 

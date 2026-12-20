@@ -38,7 +38,7 @@ from contracts import (
 )
 from live.board_filter import BOARD_HEIGHT, on_board
 from live.king_hp import read_king_hp
-from live.unit_hp import CALIBRATION_WIDTH, find_badges, match_badges
+from live.unit_hp import CALIBRATION_WIDTH, find_badges, match_badges, team_color_above_box
 from live.unit_to_card import (
     UnitMappingError,
     card_id_for,
@@ -143,7 +143,7 @@ def build_game_state(
     matched = match_badges(badges, [k[2] for k in kept], scale)
 
     units = []
-    for (team, unit, _bbox), badge in zip(kept, matched):
+    for (team, unit, bbox), badge in zip(kept, matched):
         name = unit.unit.name
         try:
             card_id = card_id_for(name)
@@ -173,6 +173,7 @@ def build_game_state(
             hp_measured=hp_measured,
             confidence=confidence,
             team_from_badge=badge_team,
+            team_from_color=team_color_above_box(arr, bbox, scale),
         ))
 
     flags = ["tile_offset_unverified"]

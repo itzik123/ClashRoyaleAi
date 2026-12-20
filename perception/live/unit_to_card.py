@@ -158,6 +158,15 @@ def card_name_to_id() -> dict[str, int]:
 
     by_norm = {_norm(engine.get_card_info(cid)["name"]): cid
                for cid in engine.get_all_card_ids()}
+    # Evolutions share their base card's name and Heroes are "Hero <base>",
+    # while CRBAB has one hand icon per base card: a variant in the trainee
+    # deck is the card that icon means.
+    from python_ai.deck import DEFAULT_DECK  # noqa: PLC0415
+
+    for cid in DEFAULT_DECK:
+        info = engine.get_card_info(int(cid))
+        name = info["name"][5:] if info["is_hero"] and info["name"].startswith("Hero ") else info["name"]
+        by_norm[_norm(name)] = int(cid)
     mapping = {}
     for field in dataclasses.fields(Cards):
         card = getattr(Cards, field.name)

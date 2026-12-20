@@ -159,3 +159,12 @@ def test_matched_badge_reports_its_team_and_fraction():
     assert hp.ally is False
     assert hp.fraction == pytest.approx(0.42)
     assert hp.bar_found is True
+
+
+def test_a_max_level_badge_with_a_yellow_digit_counts_as_a_digit():
+    # live_182336: our level-16 badges print "16" in yellow, and all were dropped.
+    from live.unit_hp import _digit_pixels
+    patch = np.zeros((4, 4, 3), np.uint8)
+    patch[:2] = (240, 220, 60)        # yellow digit
+    patch[2:] = (160, 200, 80)        # grass must not count
+    assert int(_digit_pixels(patch).sum()) == 8

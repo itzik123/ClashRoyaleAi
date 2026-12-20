@@ -236,8 +236,9 @@ class MirrorBuilder:
         gaps.towers_refused = tuple(refused)
 
         # 4. The clock, so the engine runs its own elixir phase.
-        env.set_current_tick(min(MATCH_TICKS,
-                                 seconds_to_ticks(max(0.0, gs.seconds_elapsed))))
+        # One tick early: step 5b advances it back to the perceived time.
+        env.set_current_tick(max(0, min(MATCH_TICKS,
+                                        seconds_to_ticks(max(0.0, gs.seconds_elapsed))) - 1))
 
         # 5. Units: one injection per card, visible units already deployed.
         opp_bodies: dict[int, int] = {}
@@ -260,13 +261,20 @@ class MirrorBuilder:
                 gaps.injected += 1
         self.last_opp_bodies = opp_bodies
 
+        # 5b. One no-op tick: the observation is only rebuilt by a step, so
+        # without it the teacher reads an empty board (no spell target, no
+        # threat) right after the injections.
+        noop = env.HAND_SIZE
+        env.step_self_play(noop, 0.0, 0.0, noop, 0.0, 0.0, 1)
+
         # 6. Elixir and hand last.
         env.set_elixir_for_team(0, float(gs.my_elixir))
-        if self.assume_opp_elixir is not None:
-            env.set_elixir_for_team(1, float(self.assume_opp_elixir))
-        gaps.opp_elixir_assumed = (float(self.assume_opp_elixir)
-                                   if self.assume_opp_elixir is not None
-                                   else float(env.get_elixir_for_team(1)))
+        opp = getattr(gs, "opp_elixir_estimate", None)
+        if opp is None:
+            opp = self.assume_opp_elixir
+        if opp is not None:
+            env.set_elixir_for_team(1, float(opp))
+        gaps.opp_elixir_assumed = float(opp) if opp is not None else float(env.get_elixir_for_team(1))
         gaps.opp_deck_fabricated = not self._opp_deck_given
 
         gaps.hand_set, gaps.hand_reason = self._set_hand(env, gs.my_hand)
