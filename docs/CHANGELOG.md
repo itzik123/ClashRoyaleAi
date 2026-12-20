@@ -14,6 +14,10 @@ The reasoning behind each change, with its measurements, is in
 
 *Gameplay-affecting.*
 
+- Spells deal real-game Crown Tower damage, scaled to the engine's level-9
+  towers: one Rocket now takes 11% of a Princess Tower (was 59%), The Log 1.1%
+  (was 11%). Every damaging spell is covered. See
+  `perception/UPSTREAM_REQUESTS.md` item 29.
 - A troop knocked off a bridge onto the riverbank no longer vibrates at the bridge
   mouth. It used to overshoot the mouth by a partial step, turn back, and repeat
   indefinitely: 18% of teacher-vs-teacher matches had one, up to 52 s long.

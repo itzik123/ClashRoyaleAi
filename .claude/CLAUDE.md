@@ -200,8 +200,9 @@ first step of every episode. Finished, not reverted:
   **+38%** (better on 75 boards, worse on 4), Zap +11%, Poison +7%, Arrows +4%,
   Fireball the same cell on 320/320. `teacher.spell_geometry`.
 
-**SPELLS HIT CROWN TOWERS FOR 100% OF THEIR DAMAGE -- proposed, NOT changed**
-(`perception/UPSTREAM_REQUESTS.md` item 29). The real game publishes a separate
+**SPELLS HIT CROWN TOWERS FOR 100% OF THEIR DAMAGE -- APPLIED 2026-12-07, see
+the 2026-12-07 note below** (`perception/UPSTREAM_REQUESTS.md` item 29). What
+follows is the evidence as it stood before the fix. The real game publishes a separate
 Crown Tower damage per spell: Fireball 159 of 688, Rocket 371 of 1484, The Log 41
 of 268 ([DeckShop](https://www.deckshop.pro/card/damage), friendly level 11 -- the
 level the registry's troop numbers match). `AreaSpell::spellTowerDamageMultiplier`
@@ -253,8 +254,8 @@ deviations and the before/after table are in `UPSTREAM_REQUESTS.md` item 32.
   as the rolling spells always did. So `card_probes.spell_effect` now reads
   Fireball's catch radius as 2.75, where it read 2.5.
 - **A spell can carry its own Crown Tower damage** (item 29's mechanism).
-  Only Poison sets it (21 a pulse). Every other spell still deals 100% to
-  towers, and the wider disc reach makes that gap bigger.
+  Since 2026-12-07 every damaging spell sets it (next section); this
+  paragraph described Poison as the only one.
 - **Cards:**
   - Giant Skeleton: 3126 hp; a fused bomb (3.0 s, radius 3, 886, knockback,
     `DelayedAreaDamageOnDeath`) that now reaches the tower he dies at.
@@ -287,6 +288,22 @@ Three fixes cover the eight tests that pinned the old engine:
 probe and the teacher's `_cells_for` held two copies of "on the tower", and
 fixing only the probe would have named the Graveyard the win condition and
 then cast it at its worst cell.
+
+## 2026-12-07: spells deal real-game Crown Tower damage (UPSTREAM item 29, applied)
+
+Applied on the maintainer's sign-off. `CardRegistry::crownTower(level11)` scales
+each published level-11 Crown Tower value by the engine's tower ratio
+(2534 / 3052; the King's 4008 / 4824 is the same 0.83), so one cast takes the
+same SHARE of a tower as in the real game. Measured on the rebuilt module, one
+cast on a Princess Tower: Rocket 284 (11.2%, was 1485 = 58.6%), The Log 29
+(was 269), Fireball 132, Zap 40, Arrows 63, Poison 136 (17 a pulse, was 21),
+Lightning 220, Giant Snowball 37. Barbarian Barrel (and Hero), Goblin Curse,
+Void, Tornado and Royal Delivery have no published figure and use ~25% of troop
+damage (marked "est." in the registry). C++ suite 737 cases, 736 pass, 1
+expected failure. **GAMEPLAY-AFFECTING**: a checkpoint trained before this date
+learned spell-finishing windows that no longer exist (two Rockets took a full
+Princess Tower; real: nine). The live finisher (`perception/live/finisher.py`)
+uses the same real-game shares (Log 0.0115, Rocket 0.112 of tower max).
 
 ## 2026-09-28: the Reflex Lab, a browser demo for Show HN
 

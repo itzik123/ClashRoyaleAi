@@ -29,13 +29,39 @@ Rules that apply to every item below:
 
 ---
 
-## P0. Real phone / live app integration — HIGH PRIORITY, not started (added 2026-11-10)
+## P0. Real phone / live app integration — HIGH PRIORITY, IN PROGRESS: live on an emulator over adb, no physical phone yet (added 2026-11-10)
 
 **Goal:** the bot plays Clash Royale running on a PHYSICAL Android phone. It
 captures the live screen, feeds the perception and decision loop, and taps
 its decisions back, fast enough to play a real-time match.
 
-**Where things stand.** Every live piece exists, but is built and measured
+**Status, 2026-12-20 (read this first; the table below is the 2026-11-10 plan).**
+The loop now runs LIVE with `--act` on a 720x1280 Android EMULATOR (MuMu on an
+Apple M4 Mac) in Training Camp, driven over plain adb. Several live sessions
+are on record by name in the code (`live_182336` 2026-12-08, `live_195132`,
+`live_200620`, `live_2116`, `live_213510`, `live_231228`). What landed for it:
+
+- `capture/adb.py` `AdbSource` (`mvp_loop.py --adb SERIAL`): raw
+  `exec-out screencap` without `-p`, ~120 ms/frame on MuMu against ~295 ms
+  with PNG. This revives the screencap route the table rejected (1.4-4.9 s on
+  BlueStacks), so re-measure it on a phone.
+- `actuator.py` finds platform-tools `adb` on PATH before `HD-Adb.exe`.
+- `live/unit_stabilizer.py` (side/ghost/flicker/phantom fixes),
+  `live/opponent_tracker.py` (opponent elixir from units appearing),
+  `live/finisher.py` (Log/Rocket on a confirmed low tower),
+  `live/hybrid_policy.py` (`--policy hybrid`: net proposes, simulator checks).
+  Its docstring cites `docs/ppo_handoff_and_live_search.md`, which is NOT in the
+  repo.
+- 720x1280 readers: tower HP cross-checked numeral + bar, king HP, log bait hand
+  templates (`config/templates/deck_pool_logbait*`), test frames
+  `perception/tests/assets/live_720/`.
+
+Still open: nothing has run on a PHYSICAL phone, and the pass criteria below
+(decision rate, board age p95, placement cross-tab) have not been recorded for
+the emulator runs in this file. Parts 1-3 below are partly met for the
+emulator; part 4 is unmeasured.
+
+**Where things stood on 2026-11-10.** Every live piece exists, but is built and measured
 against the BlueStacks EMULATOR on the Windows box. Nothing has run against a
 phone, and nothing has run live at all since the teacher policy landed (item 0:
 "live dry run pending"). **Do item 0's emulator dry run first.** It separates
@@ -886,7 +912,7 @@ a checkpoint.
 
 ---
 
-## 0. Stage 2: the live teacher-as-agent loop — BUILT and dry-run 2026-11-09, live run pending
+## 0. Stage 2: the live teacher-as-agent loop — BUILT and dry-run 2026-11-09; live runs on an emulator since 2026-12 (see P0)
 
 **Both modules exist, are wired as `--policy teacher`, and are tested against
 the real engine** (23 cases in `perception/tests/test_live_teacher_policy.py`,
