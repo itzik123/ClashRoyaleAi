@@ -7,6 +7,8 @@ import torch.nn.functional as F
 
 import clash_royale_env
 
+from python_ai.rl import tactical_mask as _tactical
+
 # Small on purpose: it only has to tell apart the few cards a hand slot can
 # hold; the CNN and scalar encoder give the LSTM everything else.
 CARD_EMBED_DIM = 16
@@ -634,7 +636,16 @@ class MicroRoyaleNet(nn.Module):
         # cost <= 0 marks an empty slot, never a free card.
         playable = (costs > 0.0) & (costs <= elixir + 1e-6)
         noop = torch.ones(obs.shape[0], 1, dtype=torch.bool, device=obs.device)
-        return torch.cat([playable, noop], dim=1)
+        mask = torch.cat([playable, noop], dim=1)
+        if getattr(self, "tactical", _tactical.ENABLED):  # per-net: a league opponent may differ from the trainee
+            mask = mask & self._tactical_rules().card_mask(obs)
+        return mask
+
+    def _tactical_rules(self):
+        # A plain attribute, not a submodule: state_dict stays unchanged.
+        if getattr(self, "_tactical", None) is None:
+            self._tactical = _tactical.TacticalMask(self)
+        return self._tactical
 
     def hand_card_ids(self, obs):
         """The card id in each hand slot, from the observation's one-hot. (Batch,
@@ -929,6 +940,11 @@ class MicroRoyaleNet(nn.Module):
                 legal = table[chosen_id]
 
             mask = mask & legal
+        if getattr(self, "tactical", _tactical.ENABLED):  # per-net: a league opponent may differ from the trainee
+            narrowed = mask & self._tactical_rules().place_mask(obs, card_idx)
+            # Never empty a row: a card the tactical card mask let through keeps
+            # its legal cells rather than sampling from all -inf.
+            mask = torch.where(narrowed.any(1, keepdim=True), narrowed, mask)
         return mask
 
     def freed_cells_for(self, tower_slot, card_id):

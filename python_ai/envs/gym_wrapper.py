@@ -1,3 +1,5 @@
+import glob
+import os
 import random
 
 import gymnasium as gym
@@ -54,11 +56,17 @@ def deck_spell_info(game, spell):
 
 # Champion ability slots in the deck (0, 1 or 2), derived from the engine.
 # MicroRoyaleNet builds ability heads only when this is > 0.
-DEFAULT_DECK_ABILITY_SLOTS = sum(
-    1 for _cid in DEFAULT_DECK
-    if clash_royale_env.get_card_info(_cid)["is_champion"]
-    or clash_royale_env.get_card_info(_cid)["is_hero"]
-)
+def _ability_slots(deck):
+    return sum(1 for c in deck if clash_royale_env.get_card_info(c)["is_champion"]
+               or clash_royale_env.get_card_info(c)["is_hero"])
+
+
+DEFAULT_DECK_ABILITY_SLOTS = _ability_slots(DEFAULT_DECK)
+
+
+def _tactical_default():
+    from python_ai.rl import tactical_mask  # noqa: PLC0415
+    return tactical_mask.ENABLED
 
 # Per-card spell flags, from the engine.
 SPELL_BY_CARD_ID = {
@@ -105,6 +113,11 @@ class MicroRoyaleEnv(gym.Env):
         # deck_spell_info.
         self._damage_spell = card_probes.damage_spell(self.ai_deck)
         self.opp_deck = env_config.get("opp_deck", list(ai_deck))
+        # 2026-12-20: team 0's action lands this many ticks into the step (live
+        # reaction latency below one 1 s step; 5 = 0.5 s). The opponent still
+        # acts at the step's start, once. 0 keeps the old step bit-identical.
+        self.action_delay_ticks = int(env_config.get(
+            "action_delay_ticks", os.environ.get("CLASH_ACTION_DELAY_TICKS", "0")))
         self.current_opp_deck = list(self.opp_deck)
         self.randomize_opp_deck = env_config.get("randomize_opp_deck", False)
 
@@ -176,6 +189,7 @@ class MicroRoyaleEnv(gym.Env):
             self.teacher = UtilityTeacher(self.opp_deck, team=1)
             self.teacher.set_stage(int(env_config.get("teacher_stage", 0)))
             self.teacher.reset()
+        self._init_mix(env_config)
 
         self.action_space = spaces.Dict({
             # Index HAND_SIZE is the no-op (bank elixir); the engine ignores a
@@ -207,7 +221,15 @@ class MicroRoyaleEnv(gym.Env):
         # item 23C).
         if seed is not None:
             self.game.seed(int(seed))
-        if self.deck_pool is not None:
+        if self.mix:
+            self.mix_kind = self._mix_rng.choices(
+                list(self.mix), weights=list(self.mix.values()))[0]
+        if self.mix_kind != "teacher":
+            deck = self._mix_setup()
+            self.game.set_opponent_deck(deck)
+            self.current_opp_deck = deck
+            self.current_deck_name = None  # keeps it out of the pool's estimates
+        elif self.deck_pool is not None:
             # Sampled per worker, per episode: workers are separate processes,
             # and per-episode sampling keeps each PPO batch a mix of matchups.
             picked = deck_pool.sample_deck(
@@ -258,6 +280,8 @@ class MicroRoyaleEnv(gym.Env):
         # New match, new profile and lane bias for the teacher, so it cannot be
         # memorised in one counter-line.
         if self.teacher is not None:
+            if self.mix and self.mix_kind == "teacher":
+                self.teacher.set_stage(self._mix_rng.randint(*self._mix_stages))
             self.teacher.reset()
         obs = np.array(obs_list, dtype=np.float32)
         return obs, {}
@@ -322,24 +346,41 @@ class MicroRoyaleEnv(gym.Env):
         activate_ability_slot1 = bool(_to_scalar(action.get("activate_ability_slot1", 0)))
         activate_ability_slot2 = bool(_to_scalar(action.get("activate_ability_slot2", 0)))
 
+        noop = clash_royale_env.ClashRoyaleEnv.HAND_SIZE
+        delay = self.action_delay_ticks if 0 < self.action_delay_ticks < skip_frames else 0
         if self.teacher is None:
-            step_result = self.game.step(card_idx, target_x, target_y, skip_frames,
-                                          activate_ability_slot1, activate_ability_slot2)
+            reward = 0.0
+            if delay:
+                step_result = self.game.step(noop, 0.0, 0.0, delay, False, False)
+                reward, skip_frames = float(step_result.reward), skip_frames - delay
+            if not delay or not step_result.done:
+                step_result = self.game.step(card_idx, target_x, target_y, skip_frames,
+                                              activate_ability_slot1, activate_ability_slot2)
+                reward += float(step_result.reward)
             obs = np.array(step_result.observation, dtype=np.float32)
-            reward = float(step_result.reward)
             terminated = bool(step_result.done)
         else:
             # Team 1's move comes from its own mirrored observation, in its own
             # frame; stepSelfPlay mirrors it back. Converting here would
             # double-mirror.
-            obs1 = np.asarray(self.game.get_observation_for_team(1), dtype=np.float32)
-            slot1, x1, y1 = self.teacher.act(self.game, obs1)
-            opp_ab1, opp_ab2 = self.teacher.ability_flags(self.game, obs1)
-            step_result = self.game.step_self_play(
-                card_idx, target_x, target_y, slot1, x1, y1, skip_frames,
-                activate_ability_slot1, activate_ability_slot2, opp_ab1, opp_ab2)
+            if self.mix_kind != "teacher":
+                slot1, x1, y1, opp_ab1, opp_ab2 = self._team1.act()
+            else:
+                obs1 = np.asarray(self.game.get_observation_for_team(1), dtype=np.float32)
+                slot1, x1, y1 = self.teacher.act(self.game, obs1)
+                opp_ab1, opp_ab2 = self.teacher.ability_flags(self.game, obs1)
+            reward = 0.0
+            if delay:
+                step_result = self.game.step_self_play(
+                    noop, 0.0, 0.0, slot1, x1, y1, delay, False, False, opp_ab1, opp_ab2)
+                reward = float(step_result.reward0)
+                slot1, opp_ab1, opp_ab2, skip_frames = noop, False, False, skip_frames - delay
+            if not delay or not step_result.done:
+                step_result = self.game.step_self_play(
+                    card_idx, target_x, target_y, slot1, x1, y1, skip_frames,
+                    activate_ability_slot1, activate_ability_slot2, opp_ab1, opp_ab2)
+                reward += float(step_result.reward0)
             obs = np.array(step_result.observation0, dtype=np.float32)
-            reward = float(step_result.reward0)
             terminated = bool(step_result.done)
         truncated = False
 
@@ -398,11 +439,86 @@ class MicroRoyaleEnv(gym.Env):
 
         # A finished match updates this worker's deck estimate. Not on
         # truncation, which is not a result.
+        if terminated and self.mix:
+            self._note_mix_outcome(
+                self.game.get_towers_alive(0) > self.game.get_towers_alive(1))
         if terminated and self.deck_pool is not None:
             self._record_deck_outcome(
                 self.game.get_towers_alive(0) > self.game.get_towers_alive(1))
 
         return obs, reward, terminated, truncated, info
+
+    # -- per-episode opponent mix (docs/ppo_handoff_and_live_search.md 1c) --
+    def _init_mix(self, cfg):
+        """`opponent_mix` {kind: weight}, kinds teacher / scripted / self /
+        past / bc. Off (None) keeps the single-teacher env bit-identical."""
+        self.mix = cfg.get("opponent_mix") or None
+        self.mix_kind = "teacher"
+        if not self.mix:
+            return
+        assert set(self.mix) <= {"teacher", "scripted", "self", "past", "bc", "league"}, self.mix
+        if self.teacher is None:
+            raise ValueError("opponent_mix needs opponent='teacher'")
+        seed_cfg = cfg.get("scenario_seed")
+        self._mix_rng = random.Random(
+            random.randrange(1 << 30) if seed_cfg is None else seed_cfg + 7919)
+        self._mix_stages = tuple(cfg.get("mix_stages", (6, 10)))
+        self._mix_paths = {k: cfg.get(f"mix_{k}") for k in ("self", "bc")}
+        self._mix_past = list(cfg.get("mix_past", []))
+        self._mix_past_dir = cfg.get("mix_past_dir")
+        self._mix_past_since = int(cfg.get("mix_past_since", 0))
+        from python_ai.deck import parse_deck  # noqa: PLC0415
+        self._mix_league = [(p, parse_deck(d), t == "1") for p, d, t in cfg.get("mix_league", [])]
+        if "league" in self.mix and not self._mix_league:
+            raise ValueError("opponent_mix 'league' needs CLASH_MIX_LEAGUE")
+        self._mix_tally = {}
+        self._team1 = _Team1(self.game, self.ai_deck)
+
+    def _mix_setup(self):
+        """Arm team 1 for this episode's non-teacher kind; returns its deck."""
+        t1 = self._team1
+        t1.new_episode()
+        if self.mix_kind == "scripted":
+            t1.opponent_kind = self._mix_rng.choice(
+                scenario_scripted_names())
+            t1.opponent_lane = self._mix_rng.choice(("left", "right"))
+            return list(clash_royale_env.sample_random_deck())
+        t1.opponent_kind = "neural"
+        if self.mix_kind == "league":
+            path, deck, tactical = self._mix_rng.choice(self._mix_league)
+            t1.load(path, deck, tactical)
+            return list(deck)
+        t1.load(self._mix_path(self.mix_kind), self.ai_deck, _tactical_default())
+        return list(self.ai_deck)
+
+    def _mix_path(self, kind):
+        """self: the live checkpoint (falls back to bc until it exists); past:
+        this lineage's snapshots plus the fixed list; bc: the BC init."""
+        if kind == "past":
+            snaps = []
+            if self._mix_past_dir:
+                for f in glob.glob(os.path.join(self._mix_past_dir, "*.pth")):
+                    try:
+                        if int(os.path.basename(f).split("_")[0]) >= self._mix_past_since:
+                            snaps.append(f)
+                    except ValueError:
+                        pass
+            return self._mix_rng.choice(snaps + self._mix_past or [self._mix_paths["bc"]])
+        path = self._mix_paths.get(kind)
+        if kind == "self" and not (path and os.path.exists(path)):
+            path = self._mix_paths["bc"]
+        return path
+
+    def _note_mix_outcome(self, won):
+        """Win rate per opponent kind, printed by each worker every 100 games."""
+        n, w = self._mix_tally.get(self.mix_kind, (0, 0))
+        self._mix_tally[self.mix_kind] = (n + 1, w + int(won))
+        total = sum(v[0] for v in self._mix_tally.values())
+        if total % 100 == 0:
+            print("     [MIX worker] " + "  ".join(
+                f"{k} {w_ / n_:.2f} ({n_})" for k, (n_, w_) in sorted(self._mix_tally.items())),
+                flush=True)
+            self._mix_tally = {}
 
     def _deck_pool_weights(self):
         """PFSP weights over the pool from this worker's own win-rate estimates."""
@@ -465,8 +581,65 @@ class MicroRoyaleEnv(gym.Env):
         """Set the teacher's rung. A no-op against the C++ heuristic, so
         `envs.call(...)` is always safe.
         """
+        # Under the opponent mix every teacher episode draws its own rung.
+        if self.mix:
+            return
         if self.teacher is not None:
             self.teacher.set_stage(int(stage))
 
     def set_opponent_elixir_multiplier(self, multiplier):
         self.game.set_opponent_elixir_multiplier(multiplier)
+
+def scenario_scripted_names():
+    from python_ai.envs.scripted_opponents import SCRIPTED_OPPONENTS
+    return [n.split(":", 1)[1] for n in SCRIPTED_OPPONENTS]
+
+
+class _Team1:
+    """Team 1 as a frozen net or a scripted bot, decided by selfplay_env's own
+    `_opponent_action` (bound to this holder), so the two pipelines cannot
+    drift apart."""
+
+    def __init__(self, game, deck):
+        import torch
+        from python_ai.envs.selfplay_env import MicroRoyaleSelfPlayEnv as S
+        from python_ai.models.net import MicroRoyaleNet
+        self._torch = torch
+        # One worker = one batch-1 inference: extra threads only oversubscribe
+        # the cores the other workers and the PPO update need.
+        torch.set_num_threads(1)
+        self.act = S._opponent_action.__get__(self)
+        self._scripted_opponent_action = S._scripted_opponent_action.__get__(self)
+        self.game, self.deck = game, list(deck)
+        self.device = torch.device("cpu")
+        self.opponent_net = MicroRoyaleNet(
+            num_ability_slots=DEFAULT_DECK_ABILITY_SLOTS).eval()
+        self.MAX_X = game.get_max_placement_x()
+        self.MAX_Y = game.get_own_half_max_y()
+        self.opponent_kind, self.opponent_lane = "neural", None
+        self._loaded = None
+        self.new_episode()
+
+    def new_episode(self):
+        from python_ai.models.policy_io import LSTM_HIDDEN
+        self.opponent_hx = self._torch.zeros(1, LSTM_HIDDEN)
+        self.opponent_cx = self._torch.zeros(1, LSTM_HIDDEN)
+
+    def load(self, path, deck, tactical):
+        """`deck` is the one team 1 plays; the net's ability heads follow it."""
+        self.deck = list(deck)
+        slots = _ability_slots(deck)
+        if slots != self.opponent_net.num_ability_slots:
+            from python_ai.models.net import MicroRoyaleNet
+            self.opponent_net = MicroRoyaleNet(num_ability_slots=slots).eval()
+            self._loaded = None
+        self.opponent_net.tactical = bool(tactical)
+        key = (path, os.path.getmtime(path))
+        if key == self._loaded:
+            return
+        from python_ai.models.policy_io import load_state_dict_flexible
+        ck = self._torch.load(path, map_location="cpu", weights_only=False)
+        sd = ck["model"] if isinstance(ck, dict) and "model" in ck else ck
+        load_state_dict_flexible(self.opponent_net, sd, f"mix opponent {path}")
+        self.opponent_net.eval()
+        self._loaded = key

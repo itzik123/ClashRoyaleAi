@@ -97,7 +97,7 @@ def test_the_env_overridable_weights_are_the_ones_meant_to_be_ablated():
     knobs = set(re.findall(r'"(CLASH_[A-Z_]+)"', src))
     assert knobs == {"CLASH_W_WINCON_DAMAGE", "CLASH_SPELL_ANNEAL_EPISODES",
                      "CLASH_SPELL_ANNEAL_START", "CLASH_SOLVENCY",
-                     "CLASH_SOLVENCY_COEF"}, knobs
+                     "CLASH_SOLVENCY_COEF", "CLASH_LOW_ELIXIR_RENT"}, knobs
 
 
 def test_the_biasing_terms_are_documented_as_biasing():

@@ -20,6 +20,7 @@ The handoff is an episode count within the phase; PHASE2_ENTRY_WIN_RATE gates
 only mirror -> random_opponent.
 """
 import math
+import functools
 import os
 import random
 import subprocess
@@ -44,7 +45,7 @@ from python_ai.opponents.teacher import remap_legacy_stage  # noqa: E402
 from python_ai.rewards.shaping import building_hp_end  # noqa: E402
 from python_ai.rl.base_trainer import BaseTrainer  # noqa: E402
 from python_ai.rl.checkpointing import (  # noqa: E402
-    STAGE_CHECKPOINT_DIR, run_path, save_stage_snapshot, weights_path,
+    HISTORICAL_CHECKPOINT_DIR, STAGE_CHECKPOINT_DIR, run_path, save_stage_snapshot, weights_path,
 )
 from python_ai.rl.config import PHASE1_ENTROPY, PPOConfig  # noqa: E402
 from python_ai.rl.seeding import worker_seeds  # noqa: E402
@@ -111,19 +112,47 @@ def sample_random_deck():
     return clash_royale_env.sample_random_deck()
 
 
-def make_env(seed=None):
+def _opponent_mix_config():
+    """CLASH_OPPONENT_MIX="teacher:0.35,scripted:0.2,self:0.15,past:0.15,bc:0.15"
+    turns on the per-episode opponent mix (docs/ppo_handoff_and_live_search.md
+    1c); unset, phase 1 is unchanged."""
+    spec = os.environ.get("CLASH_OPPONENT_MIX")
+    if not spec:
+        return {}
+    mix = {k: float(v) for k, v in (p.split(":") for p in spec.split(","))}
+    lo, hi = (int(x) for x in os.environ.get("CLASH_MIX_STAGES", "6-10").split("-"))
+    return {"opponent_mix": mix, "mix_stages": (lo, hi),
+            "mix_self": weights_path(os.environ.get("CLASH_WEIGHTS", "model_weights.pth")),
+            "mix_bc": os.environ.get("CLASH_KL_REF"),
+            "mix_past": [p for p in os.environ.get("CLASH_MIX_PAST", "").split(",") if p],
+            "mix_past_dir": HISTORICAL_CHECKPOINT_DIR,
+            "mix_past_since": int(os.environ.get("CLASH_MIX_PAST_SINCE", "0")),
+            # "path|deck spec|tactical 0/1;..." -- frozen nets on their own decks.
+            "mix_league": [tuple(e.split("|")) for e in
+                           os.environ.get("CLASH_MIX_LEAGUE", "").split(";") if e]}
+
+
+def make_env(seed=None, noisy=False, dr=None):
     """A phase-1 worker factory. `seed` is this worker's own (from
-    `rl.seeding.worker_seeds`).
+    `rl.seeding.worker_seeds`). `noisy` workers see a perception-like
+    observation (envs/sensor_noise.py).
     """
     def _init():
         # The C++ heuristic remains an evaluation anchor
         # (train_selfplay.BUILTIN_ANCHORS).
-        return gym_wrapper.MicroRoyaleEnv({
+        if dr is not None:
+            from python_ai.envs.sensor_noise import SensorNoiseEnv  # noqa: PLC0415
+            cls = functools.partial(SensorNoiseEnv, seed=seed, noisy=noisy,
+                                    ramp_episodes=dr)
+        else:
+            cls = gym_wrapper.MicroRoyaleEnv
+        return cls({
             "opponent": PHASE1_OPPONENT,
             "teacher_stage": 0,
             "scenario_seed": seed,
             "deck_pool": PHASE1_DECK_POOL,
-            "defensive_scenario_prob": PHASE1_DEFENSIVE_SCENARIO_PROB})
+            "defensive_scenario_prob": PHASE1_DEFENSIVE_SCENARIO_PROB,
+            **_opponent_mix_config()})
     return _init
 
 
@@ -163,9 +192,19 @@ class Phase1Trainer(BaseTrainer):
 
     # -- environment --------------------------------------------------------
     def build_envs(self):
+        # CLASH_SENSOR_NOISE_FRAC of the workers (default none) train on
+        # perception-like observations.
+        frac = float(os.environ.get("CLASH_SENSOR_NOISE_FRAC", "0"))
+        seeds = worker_seeds(self.cfg.seed, self.cfg.num_envs)
+        n_noisy = int(round(frac * len(seeds)))
+        if n_noisy:
+            print(f">>> sensor-noise domain randomisation on {n_noisy}/{len(seeds)} workers")
         return gym.vector.AsyncVectorEnv(
-            [make_env(seed=s)
-             for s in worker_seeds(self.cfg.seed, self.cfg.num_envs)])
+            [make_env(seed=s, noisy=i < n_noisy,
+                      # per-worker ramp: CLASH_SENSOR_NOISE_RAMP total episodes
+                      dr=(max(1, int(os.environ.get("CLASH_SENSOR_NOISE_RAMP", "5000"))
+                              // len(seeds)) if n_noisy else None))
+             for i, s in enumerate(seeds)])
 
     def build_replay_env(self):
         env = gym_wrapper.MicroRoyaleEnv({"opponent": PHASE1_OPPONENT,
@@ -294,6 +333,11 @@ class Phase1Trainer(BaseTrainer):
             self.curriculum.note_outcome(self.metrics.outcomes[-1])
         if self.episodes_completed % 10 == 0:
             self._print_progress()
+
+        # Under the opponent mix every teacher episode draws its own rung, so the
+        # ladder is frozen: a win rate against mixed opponents would only demote it.
+        if os.environ.get("CLASH_OPPONENT_MIX"):
+            return
 
         # Order is load-bearing: the phase gate first, because the stage gate
         # clears the outcome window when it fires.

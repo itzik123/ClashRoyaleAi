@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import math
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -27,6 +28,22 @@ from python_ai.rl import deck_coverage
 from python_ai.rl.engine_stats import next_card_labels
 from python_ai.rl import abilities as ability_mod
 from python_ai.rl.optim_step import clip_and_step
+
+
+def _rows_kl(p_logits, q_logits, weight):
+    """Weighted mean over rows of KL(softmax p || softmax q). Only rows with
+    weight > 0 are touched (inactive rows may be all -inf), and illegal arms
+    (-inf in both) contribute exactly 0 with a finite gradient."""
+    w = weight.reshape(-1)
+    sel = w > 0
+    p = p_logits.reshape(w.shape[0], -1)[sel]
+    q = q_logits.reshape(w.shape[0], -1)[sel]
+    lp, lq = F.log_softmax(p, -1), F.log_softmax(q, -1)
+    ok = torch.isfinite(lp) & torch.isfinite(lq)
+    lp = torch.where(ok, lp, torch.zeros_like(lp))
+    lq = torch.where(ok, lq, torch.zeros_like(lq))
+    kl = torch.where(ok, lp.exp() * (lp - lq), torch.zeros_like(lp)).sum(-1)
+    return (kl * w[sel]).sum() / w[sel].sum().clamp(min=1.0)
 
 
 def _mean(xs):
@@ -86,6 +103,12 @@ class UpdateStats:
     #: Minibatches dropped for a non-finite gradient. Must be 0; a sustained
     #: nonzero count is a real numerical fault the guard only contains.
     nonfinite_skips: int = 0
+    #: KL(pi || BC reference) on decision rows (card + placement), and the
+    #: adaptive coefficient after this update; nan without CLASH_KL_REF.
+    kl_ref: float = float("nan")
+    kl_beta: float = float("nan")
+    #: True while the critic warm-up holds the policy terms at zero.
+    warmup: bool = False
 
     @property
     def worst_card(self):
@@ -111,6 +134,36 @@ class PPOUpdater:
         #: Only the advisor term needs log(placement cells); the entropy heads
         #: are normalized by their reachable arm count.
         self.log_n_placement = float(np.log(net.placement_cells))
+        # BC handoff (docs/ppo_handoff_and_live_search.md 1a/1b). Both off by
+        # default, so an unset environment is the old update exactly.
+        self.n_updates = 0
+        self.critic_warmup = int(os.environ.get("CLASH_CRITIC_WARMUP_UPDATES", 0))
+        self.ref_net = None
+        from python_ai.rl.bc_aux import from_env as _bc_aux_from_env
+        self.bc_aux = _bc_aux_from_env()   # None unless CLASH_BC_AUX_DATA + CLASH_BC_AUX_COEF
+        if self.bc_aux is not None:
+            print(f"BC aux: {len(self.bc_aux.files)} shards, coef {self.bc_aux.coef}")
+        # Fixed beta, linearly annealed to 0 over CLASH_KL_ANNEAL_EPISODES counted
+        # from CLASH_KL_ANNEAL_START (default: the first update's episode).
+        self.kl_beta0 = float(os.environ.get("CLASH_KL_BETA", 0.02))
+        self.kl_beta = self.kl_beta0
+        self.kl_anneal = int(os.environ.get("CLASH_KL_ANNEAL_EPISODES", 0))
+        self.kl_start = (int(os.environ["CLASH_KL_ANNEAL_START"])
+                         if os.environ.get("CLASH_KL_ANNEAL_START") else None)
+        ref = os.environ.get("CLASH_KL_REF")
+        if ref:
+            from python_ai.models.policy_io import load_state_dict_flexible
+            self.ref_net = type(net)(num_ability_slots=int(
+                getattr(net, "num_ability_slots", 0) or 0))
+            ck = torch.load(ref, map_location="cpu", weights_only=False)
+            sd = ck["model"] if isinstance(ck, dict) and "model" in ck else ck
+            load_state_dict_flexible(self.ref_net, sd, f"KL reference {ref}")
+            self.ref_net.to(next(net.parameters()).device).eval()
+            for p in self.ref_net.parameters():
+                p.requires_grad_(False)
+            print(f"KL leash to {ref} (card slots + cells, not play/wait): beta "
+                  f"{self.kl_beta0} -> 0 over {self.kl_anneal or 'inf'} episodes; "
+                  f"critic warm-up {self.critic_warmup} updates")
 
     def _segments(self, device):
         """Every (chunk-start, env) pair is one independent training segment."""
@@ -124,7 +177,8 @@ class PPOUpdater:
 
     def update(self, batch, advantages_norm, returns, vf_clip_range,
                ent_coef_card, ent_coef_placement, coverage_coef,
-               collect_per_card=True, deck_coverage_coef=None, aux_scale=1.0):
+               collect_per_card=True, deck_coverage_coef=None, aux_scale=1.0,
+               episodes=0):
         """Run `ppo_epochs` passes over the rollout and return an UpdateStats.
 
         `batch` is `RolloutBuffer.stack()`; `advantages_norm` and `returns`
@@ -185,6 +239,16 @@ class PPOUpdater:
                      if deck_coverage_coef is None else deck_coverage_coef)
         ent_card_log, ent_place_log, ent_place_noop_log = [], [], []
         percard_place_ent = defaultdict(list)
+        kl_log = []
+        bc_aux_log = []
+        # Warm-up: the critic (and aux heads) learn, the policy terms are off.
+        warm = self.n_updates < self.critic_warmup
+        if self.kl_start is None:
+            self.kl_start = episodes
+        if self.kl_anneal:
+            self.kl_beta = self.kl_beta0 * max(
+                0.0, 1.0 - (episodes - self.kl_start) / self.kl_anneal)
+        policy_scale = 0.0 if warm else 1.0
 
         for epoch in range(cfg.ppo_epochs):
             seg_perm = np.random.permutation(n_segments)
@@ -416,12 +480,43 @@ class PPOUpdater:
 
                 # The coverage delta is already signed: an entropy bonus
                 # (negative) plus an advisor KL penalty (positive).
-                loss = (actor_loss + 0.5 * critic_loss - entropy_bonus
-                        + cov_delta
-                        + deck_coef * deck_pen
+                kl = torch.zeros((), device=device)
+                if self.ref_net is not None and has_decision and self.kl_beta > 0:
+                    # shortcut: the reference reuses the trainee's recorded LSTM
+                    # state (its own is not stored); exact at the handoff, and
+                    # the leash keeps the two close. Store ref hx if KL drifts.
+                    ref = self.ref_net
+                    with torch.no_grad():
+                        rf, rce, rsp, rhi = ref.extract_features_hires(mb_obs_flat)
+                        rfwd = ref.forward_sequence(
+                            rf.view(L, B, -1),
+                            rce.view(L, B, ref.hand_size + 1, -1),
+                            rsp.view(L, B, *rsp.shape[1:]), mb_obs_seq,
+                            card_mask_seq, mb_card_actions, mb_masks, (rhx, rcx),
+                            extra_card_idx_seq=cf_idx,
+                            hires_seq=rhi.view(L, B, *rhi.shape[1:]),
+                            active_rows=active_rows,
+                            **({"with_ability": True} if ability_actions_seq is not None else {}))
+                    # Hand slots only: the play/wait arm (last) stays free, so
+                    # an emergency defence is never pulled back toward BC timing.
+                    kl = _rows_kl(cl_seq[..., :-1], rfwd[0][..., :-1], mb_decision)
+                    if n_placed > 0.0:
+                        kl = kl + _rows_kl(pl_seq, rfwd[1], mb_placed)
+                    kl_log.append(float(kl.detach()))
+
+                loss = (policy_scale * (actor_loss - entropy_bonus
+                                        + cov_delta + deck_coef * deck_pen)
+                        + 0.5 * critic_loss
+                        # Under policy_scale too: in the warm-up the leash would
+                        # be the only term moving the policy, toward the reference.
+                        + policy_scale * self.kl_beta * kl
                         + (cfg.aux_card_coef * cfg.aux_card_scale * float(aux_scale)
                            * aux_for_grad)
                         + cfg.cycle_id_coef * cycle_id_loss)
+                if self.bc_aux is not None and not warm:
+                    bc = self.bc_aux.loss(self.net)
+                    loss = loss + bc
+                    bc_aux_log.append(float(bc.detach()))
 
                 self.optimizer.zero_grad()
                 loss.backward()
@@ -460,7 +555,14 @@ class PPOUpdater:
                     clip_fracs.append(
                         ((clipped * mb_decision).sum() / n_decision).item())
 
+        self.n_updates += 1
+        kl_mean = _mean(kl_log)
+        if bc_aux_log:
+            print(f"     [BC aux] {_mean(bc_aux_log):.4f} (x coef, {len(bc_aux_log)} minibatches)", flush=True)
         return UpdateStats(
+            kl_ref=kl_mean,
+            kl_beta=self.kl_beta if self.ref_net is not None else float("nan"),
+            warmup=warm,
             actor_loss=_mean(actor_losses),
             critic_loss=_mean(critic_losses),
             entropy=_mean(entropy_bonuses),

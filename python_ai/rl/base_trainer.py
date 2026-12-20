@@ -533,7 +533,8 @@ class BaseTrainer:
             # The next-card aux loss is ramped in; see
             # PPOConfig.aux_warmup_episodes.
             aux_scale=aux_warmup_scale(self.episodes_completed,
-                                       cfg.aux_warmup_episodes))
+                                       cfg.aux_warmup_episodes),
+            episodes=self.episodes_completed)
 
     def _note_placements(self, batch):
         """Feed this rollout's real placements (card id, cell) to the modal-share
@@ -553,6 +554,12 @@ class BaseTrainer:
             hand = self.net.hand_card_ids(obs)
             ids = hand.gather(1, cards[placed].view(-1, 1)).squeeze(1)
             self._modal_share.add_update(ids.tolist(), cells[placed].tolist())
+        # 2026-12-15: per-update play counts, so a dead card (Inferno, Rocket) coming back
+        # is readable in the console log, not only as a modal share in TensorBoard.
+        from collections import Counter
+        from python_ai.engine_constants import card_name
+        print("     Plays: " + "  ".join(f"{card_name(c)[:9]} {n}"
+                                         for c, n in Counter(ids.tolist()).most_common()))
 
     def log_update(self, stats):
         """TensorBoard series shared by both pipelines, plus the controller step."""
@@ -638,7 +645,13 @@ class BaseTrainer:
               f"Critic: {stats.critic_loss:.5f} | Entropy: {stats.entropy:.4f} | "
               f"ClipFrac: {stats.clip_frac:.4f} | "
               f"NextCardCE: {stats.aux_ce:.2f} Acc: {stats.aux_acc:.2f} | "
-              f"CycleId: {stats.cycle_id_ce:.2f} Acc: {stats.cycle_id_acc:.2f}")
+              f"CycleId: {stats.cycle_id_ce:.2f} Acc: {stats.cycle_id_acc:.2f}"
+              + (f" | KL_ref: {stats.kl_ref:.4f} beta {stats.kl_beta:.3f}"
+                 if stats.kl_beta == stats.kl_beta else "")
+              + (" | CRITIC WARM-UP" if stats.warmup else ""))
+        if stats.kl_beta == stats.kl_beta:
+            self.writer.add_scalar("Training/KL_ref", stats.kl_ref, ep)
+            self.writer.add_scalar("Training/KL_beta", stats.kl_beta, ep)
 
     def _log_per_card(self, stats):
         """H(placement | card), and the minimum over cards.
@@ -751,7 +764,11 @@ class BaseTrainer:
         clean = load_state_dict_flexible(
             self.net, checkpoint["model"],
             f"{self.pipeline_name} resume ({self.weight_path})")
-        if clean:
+        if clean and checkpoint["optimizer"] is None:
+            # A BC handoff checkpoint (docs/ppo_handoff_and_live_search.md
+            # Part 0): stale Adam moments would jolt the new weights.
+            print(f"Optimizer state deliberately empty -- fresh Adam at lr {self.cfg.lr}")
+        elif clean:
             self.optimizer.load_state_dict(checkpoint["optimizer"])
         else:
             print("Optimizer state NOT restored (architecture mismatch above) "
