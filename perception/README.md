@@ -28,11 +28,46 @@ the C++ core are read-only from here.
 | 6 — `State` → `GameState` adapter | **built, running live** (2026-07-31) | `live/adapter.py`. Closes the loop against the live emulator at **917 ms/iteration** inside a 1000 ms budget. Still missing: the match clock and cumulative elixir spend. |
 | 6 — live frame source | **built and measured** (2026-07-31) | `capture/window.py`, Windows.Graphics.Capture. ~100 ms/frame, works while the window is covered. See *Live capture*. |
 | 6 — per-unit HP | **fitted against 60 hand labels** | "is this unit damaged", population-weighted over 226 detections: precision **0.79 → 0.98**, recall **0.34 → 0.56**. See *Findings* 7. |
-| 7 — the teacher plays as us | **built, tested and dry-run on a replay; live run pending** (2026-11-09) | `live/mirror.py` rebuilds the engine from each `GameState` (towers, clock, unit HP, deploy time, elixir, hand -- every fabricated field reported in `MirrorGaps`); `live/teacher_policy.py` lets the UtilityTeacher rank candidates on it. `mvp_loop.py --policy teacher`. ~11 ms per decision of a 1000 ms period. 23 engine-backed tests. See `docs/TODO.md` item 0. |
+| 7 — the teacher plays as us | **built, tested and dry-run on a replay; live emulator runs since 2026-12** (2026-11-09, updated 2026-12-20) | `live/mirror.py` rebuilds the engine from each `GameState` (towers, clock, unit HP, deploy time, elixir, hand -- every fabricated field reported in `MirrorGaps`); `live/teacher_policy.py` lets the UtilityTeacher rank candidates on it. `mvp_loop.py --policy teacher`. ~11 ms per decision of a 1000 ms period. 23 engine-backed tests. See `docs/TODO.md` item 0. |
+| 8 — macOS / MuMu live loop (`logbait-live-2026-12`) | **running live with `--act` in Training Camp; physical phone untested** (2026-12-20) | `capture/adb.py` (`AdbSource`, raw `adb exec-out screencap`, ~120 ms/frame on MuMu / Apple M4), 720×1280 cross-checked tower/king HP & `deck_pool_logbait*` hand templates, `live/unit_stabilizer.py`, `live/opponent_tracker.py`, `live/finisher.py`, `live/hybrid_policy.py` (`--policy hybrid`), and env-selectable detector models (`CRBAB_UNITS_MODEL`, `CRBAB_SIDE_MODEL`, `CRBAB_LOW_CONF`, fine-tuned `side_ft.onnx`). Live camp test with `BEST_A.pth` (`bestA_1814`, 2026-12-16): 2–1 win, 42 plays, 100% tap confirmation. See *2026-12-20 macOS / MuMu live update* below. |
 
 The live sensor's output contract is `GameState` in `contracts.py` — **shared,
 neither side changes it alone**. Perception emits it and stops; encoding the
 13,606 floats belongs to the training side, which owns the layout.
+
+### 2026-12-20 macOS / MuMu live update (`logbait-live-2026-12`)
+
+The Windows / BlueStacks measurements below still stand for that host. On the
+macOS (Apple M4) + 720×1280 MuMu emulator path, the loop runs live via plain
+`adb`:
+
+- **Capture & actuation**: `capture/adb.py` (`mvp_loop.py --adb SERIAL`) skips
+  PNG encoding (`adb exec-out screencap` without `-p`), measuring **~120 ms/frame**
+  on MuMu against ~295 ms with `-p`. `live/actuator.py` resolves `adb` on PATH
+  before `HD-Adb.exe` and adds opt-in `tap_ability(Tap)` (`mvp_loop.py --ability-tap auto|X,Y`,
+  off by default). `live/ability_button.py` reads the Hero button as
+  ready/dim/absent (calibrated on 203 real frames: 54/15/134); the tap fires
+  only on `ready`, and the adapter drops detections on the button while it is
+  shown. Not yet run live.
+- **Detector models**: `CRBAB_UNITS_MODEL`, `CRBAB_SIDE_MODEL` and
+  `CRBAB_LOW_CONF` select weights and confidence floor at runtime. `side_ft.onnx`
+  is tracked in git; `units_M_480x352_ft3.onnx` is local/untracked. Further
+  fine-tuning (`ft4` for Bats/Firecracker) is currently blocked because the `ft3`
+  training assets (`handoff/yolo/`, `yolo-venv`, base `.pt`, original `live_logs`
+  frames) are absent from both local disk and external backup.
+- **Stabilization, finisher, hybrid search**: `live/unit_stabilizer.py` filters
+  side flips, ghosts and flicker; `live/finisher.py` overrides for confirmed
+  lethal Log (0.0115) / Rocket (0.112) windows; `live/hybrid_policy.py`
+  (`--policy hybrid`) combines `NeuralPolicy` proposals with mirror rollouts.
+- **Live opponent elixir tracker (`live/opponent_tracker.py`)**: updated
+  2026-12-20 to match same-name tracks before relabelling, refund 10-cap regen
+  lost during the 3-frame confirmation window, and accept an `elapsed` match
+  clock (wired in `mvp_loop.py` since 2026-12-21 through `clock.match_clock.MatchClock`,
+  with the 2x/3x phase times derived from `elixir_multiplier_at_tick`). Measured on 16-deck engine matches
+  with perfect vision (`../handoff/upgrade_1220/opp_tracker_ab.txt`):
+  - knowable-body MAE: **2.50 → 2.34** (1.0 s), **1.87 → 1.78** (0.5 s)
+  - true-elixir MAE: **2.56 → 2.68** (1.0 s), **3.00 → 3.10** (0.5 s) — error
+    dominated by invisible enemy spells.
 
 ### Recordings
 

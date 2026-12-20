@@ -305,6 +305,46 @@ learned spell-finishing windows that no longer exist (two Rockets took a full
 Princess Tower; real: nine). The live finisher (`perception/live/finisher.py`)
 uses the same real-game shares (Log 0.0115, Rocket 0.112 of tower max).
 
+## 2026-12-20: log bait branch status, model eval, and live upgrades
+
+Branch `logbait-live-2026-12` (5 commits ahead of `origin/main`) runs on an
+Apple Silicon macOS host (`venv/` Python 3.11 + C++ engine built with `-O3`)
+alongside a 720×1280 MuMu emulator over plain `adb`. Summary of measured
+results from `../handoff/eval_20261220/` and `../handoff/upgrade_1220/REPORT.md`:
+
+- **Active checkpoint (`eval_20261220`, seeded `mode=neural`, argmax, minimal
+  tactical mask, 1 s delay, teacher 10; 48 ladder + 24 camp):**
+  - `python_ai/league_v2/BEST_A.pth` remains #1: ladder **37-9-2 (0.771)**
+    (mean elixir 3.30), camp **24-0-0 (1.000)** (3.20), combined **61/72 (0.847)**.
+  - `python_ai/logbait_league_v2_ppo_selfplay.pth` (170,860 self-play episodes
+    after Phase C) regressed sharply: ladder **19-27-2 (0.396)** (elixir 5.04),
+    camp **16-7-1 (0.667)** (4.71), combined **35/72 (0.486)**. Do not promote
+    over `BEST_A.pth`.
+- **0.5 s latency A/B on `BEST_A.pth` (`upgrade_1220/run_eval.sh`):**
+  1.0 s step + 1.0 s delay **0.847** (ladder 0.771, camp 1.000) vs 0.5 s delay /
+  1.0 s step **0.819** (ladder 0.792, camp 0.875) vs 0.5 s step + 0.5 s delay
+  **0.806** (ladder 0.729, camp 0.958). Defaults stay at 1.0 s; sub-step delay
+  is opt-in via `action_delay_ticks` / `CLASH_ACTION_DELAY_TICKS` (default `0`).
+- **Live opponent elixir tracker (`perception/live/opponent_tracker.py`):**
+  same-name matching before relabel, refund of 10-cap regen lost during the
+  3-frame confirmation delay, and `elapsed` match-clock argument (wired in
+  `mvp_loop.py` since 2026-12-21 via `MatchClock`, phases derived from
+  `elixir_multiplier_at_tick`). Measured on 16-deck engine matches with perfect vision
+  (`opp_tracker_ab.txt`): knowable-body MAE **2.50 -> 2.34** (1.0 s) and
+  **1.87 -> 1.78** (0.5 s); true-elixir MAE **2.56 -> 2.68** / **3.00 -> 3.10**,
+  dominated by invisible enemy spells.
+- **Hero Knight ability tap & `ft4` status:** `AdbActuator.tap_ability` and
+  `mvp_loop.py --ability-tap auto|X,Y` are wired off-by-default. Since
+  2026-12-21 `live/ability_button.py` reads the button (ready/dim/absent,
+  calibrated on 203 frames: 54/15/134 exactly), the tap fires only on `ready`,
+  and while the button is on screen the adapter drops the Battle Ram/Hog false
+  positives the detector reads off it. Verified live in 2 Training Camp games
+  on 2026-12-21, but BEST_A's ability head never chose "activate" (P on ready
+  decisions median 0.13, max 0.33), so it tapped 0 times; see `docs/TODO.md` P0. `ft4` detector fine-tuning is
+  blocked because the `ft3` training assets (`handoff/yolo/`, `yolo-venv`, base
+  `.pt`, original `live_logs` frames) are missing from both local disk and the
+  external SSD backup.
+
 ## 2026-09-28: the Reflex Lab, a browser demo for Show HN
 
 `web/lab/` (README there): one attacker, one defender, and a plain-JS
